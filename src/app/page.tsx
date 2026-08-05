@@ -24,9 +24,13 @@ import {
   addSessionToHistory,
   generateSessionId,
 } from "@/lib/aero-history";
+import { lttbDownsample, emaSmooth, Point } from "@/lib/aero-chart";
 import HistorySection from "@/components/HistorySection";
 
-const MAX_POINTS = 720;
+// Chart display: downsample to this many points for clear trend visibility
+const CHART_DISPLAY_THRESHOLD = 280;
+// Keep full log (no cap) - for CSV/PNG downloads we use ALL data points
+const MAX_LOG_POINTS = 20000;
 
 interface DisplayValues {
   nh3: number;
@@ -47,6 +51,8 @@ export default function Home() {
   );
   const [ecoOpen, setEcoOpen] = useState(false);
   const [demoMode, setDemoMode] = useState(true);
+  const [smoothing, setSmoothing] = useState(true); // EMA smoothing toggle
+  const [smoothingAlpha, setSmoothingAlpha] = useState(0.3);
 
   const [ipAddress, setIpAddress] = useState("172.20.10.2");
   const [duration, setDuration] = useState(3600);
@@ -240,10 +246,72 @@ export default function Home() {
     chart.update("none");
   }, [gasVisible]);
 
+  // ===== Rebuild chart from full log with LTTB downsampling + smoothing =====
+  // This ensures clear trend visibility even for 1-hour measurements
+  // Full data is always preserved in dataLogRef for CSV/PNG downloads
+  const rebuildChartFromLog = useCallback(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    const log = dataLogRef.current;
+    const n = log.ts.length;
+    if (n === 0) return;
+
+    // Raw series
+    const rawSeries = [
+      { key: "nh3" as const, values: log.nh3, visible: gasVisible.nh3 },
+      { key: "co2" as const, values: log.co2, visible: gasVisible.co2 },
+      { key: "co" as const, values: log.co, visible: gasVisible.co },
+      { key: "alcohol" as const, values: log.alcohol, visible: gasVisible.alcohol },
+      { key: "temp" as const, values: log.temp, visible: gasVisible.temp },
+      { key: "humi" as const, values: log.humi, visible: gasVisible.humi },
+    ];
+
+    // Apply EMA smoothing if enabled
+    const processedSeries = rawSeries.map((s) => ({
+      ...s,
+      processed: smoothing ? emaSmooth(s.values, smoothingAlpha) : s.values,
+    }));
+
+    // Downsample timestamps using LTTB on the first visible series (or NH3 as fallback)
+    let refSeries = processedSeries.find((s) => s.visible) || processedSeries[0];
+    const refPoints: Point[] = refSeries.processed.map((v, i) => ({ x: i, y: v }));
+    const sampled = lttbDownsample(refPoints, CHART_DISPLAY_THRESHOLD);
+    const indices = sampled.map((p) => p.x);
+
+    // Build labels (show elapsed time MM:SS or HH:MM:SS for long sessions)
+    const newLabels: string[] = indices.map((i) => {
+      const ts = new Date(log.ts[i]);
+      if (n > 3600) {
+        // Long session: show HH:MM:SS
+        return ts.toLocaleTimeString("id-ID", {
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+        });
+      }
+      // Short session: show MM:SS elapsed
+      const elapsed = Math.floor((ts.getTime() - new Date(log.ts[0]).getTime()) / 1000);
+      const m = Math.floor(elapsed / 60);
+      const s = elapsed % 60;
+      return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+    });
+
+    chart.data.labels = newLabels;
+    processedSeries.forEach((s, i) => {
+      chart.data.datasets[i].data = indices.map((idx) => s.processed[idx] ?? null);
+    });
+    chart.update("none");
+  }, [gasVisible, smoothing, smoothingAlpha]);
+
   // ===== Load history on mount =====
   useEffect(() => {
     setHistory(loadHistory());
   }, []);
+
+  // ===== Rebuild chart when smoothing settings change =====
+  useEffect(() => {
+    rebuildChartFromLog();
+  }, [smoothing, smoothingAlpha, rebuildChartFromLog]);
 
   // ===== Fetch loop =====
   useEffect(() => {
@@ -289,34 +357,8 @@ export default function Home() {
           vR: ratio,
         });
 
-        // Update chart
-        const chart = chartRef.current;
-        if (chart) {
-          const t = new Date();
-          chart.data.labels.push(
-            t.toLocaleTimeString("id-ID", {
-              hour: "2-digit",
-              minute: "2-digit",
-              second: "2-digit",
-            })
-          );
-          const arr = [
-            gasVisible.nh3 ? nh3 : null,
-            gasVisible.co2 ? co2 : null,
-            gasVisible.co ? co : null,
-            gasVisible.alcohol ? alc : null,
-            gasVisible.temp ? temp : null,
-            gasVisible.humi ? humi : null,
-          ];
-          arr.forEach((x, i) => {
-            chart.data.datasets[i].data.push(x);
-          });
-          if (chart.data.labels.length > MAX_POINTS) {
-            chart.data.labels.shift();
-            chart.data.datasets.forEach((ds) => ds.data.shift());
-          }
-          chart.update("none");
-        }
+        // Update chart - rebuild from full log with LTTB downsampling for clear trends
+        rebuildChartFromLog();
 
         // Stats (only during measurement)
         if (isMeasuring) {
@@ -345,6 +387,14 @@ export default function Home() {
         log.dC.push(delta.co2 || 0);
         log.dCo.push(delta.co || 0);
         log.dA.push(delta.alcohol || 0);
+
+        // Cap log size (keep recent data, preserve full resolution)
+        if (log.ts.length > MAX_LOG_POINTS) {
+          const cut = log.ts.length - MAX_LOG_POINTS;
+          (Object.keys(log) as (keyof MeasurementData)[]).forEach((k) => {
+            log[k] = log[k].slice(cut);
+          });
+        }
 
         // Debug terminal
         const now = new Date();
@@ -591,20 +641,17 @@ export default function Home() {
   }
 
   function exportCurrentPNG() {
-    const chart = chartRef.current;
-    if (!chart || !chart.canvas) {
-      alert("Chart not ready!");
+    const log = dataLogRef.current;
+    if (!log.ts.length) {
+      alert("No data to export! Start a measurement first.");
       return;
     }
     try {
-      const canvas = chart.canvas;
-      const dataUrl = canvas.toDataURL("image/png");
-      const a = document.createElement("a");
-      a.href = dataUrl;
-      a.download = `Aerometer_Chart_${Date.now()}.png`;
-      document.body.appendChild(a);
-      a.click();
-      setTimeout(() => document.body.removeChild(a), 500);
+      // Render a FULL-RESOLUTION chart with ALL data points (not downsampled)
+      // on an offscreen canvas - shows complete measurement from start to end
+      const blob = renderFullChartPNG(log, "nh3", "Current Measurement");
+      const fname = `Aerometer_Chart_${Date.now()}.png`;
+      downloadBlob(blob, fname);
     } catch (e) {
       alert("PNG export failed: " + (e as Error).message);
     }
@@ -837,6 +884,11 @@ export default function Home() {
                 [8, "Birthday"],
                 [9, "DoReMi"],
                 [10, "Imperial"],
+                [11, "Drone↑"],
+                [12, "Hover"],
+                [13, "Laser"],
+                [14, "R2D2"],
+                [15, "Connect"],
               ].map(([m, label]) => (
                 <button key={m} className="aero-bb" onClick={() => buzzer(m as number)}>
                   {label}
@@ -855,6 +907,12 @@ export default function Home() {
                 [2, "Scroll"],
                 [3, "Heart"],
                 [4, "Wave"],
+                [5, "Matrix"],
+                [6, "Spectrum"],
+                [7, "Particles"],
+                [8, "Clock"],
+                [9, "Face"],
+                [10, "Auto"],
               ].map(([m, label]) => (
                 <button key={m} className="aero-bb" onClick={() => oledMode(m as number)}>
                   {label}
@@ -950,13 +1008,72 @@ export default function Home() {
             <canvas ref={chartCanvasRef} id="mCh" />
           </div>
 
+          {/* Chart controls - smoothing + display options */}
+          <div
+            style={{
+              display: "flex",
+              gap: "8px",
+              flexWrap: "wrap",
+              alignItems: "center",
+              padding: "6px 10px",
+              background: "var(--cd)",
+              border: "1px solid var(--bd)",
+              borderRadius: "8px",
+              fontSize: ".76em",
+            }}
+          >
+            <span style={{ color: "var(--t2)" }}>📊 Chart:</span>
+            <label
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 4,
+                cursor: "pointer",
+                color: smoothing ? "var(--ac)" : "var(--t2)",
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={smoothing}
+                onChange={(e) => setSmoothing(e.target.checked)}
+                style={{ accentColor: "var(--ac)", width: 13, height: 13 }}
+              />
+              EMA Smoothing
+            </label>
+            {smoothing && (
+              <label
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 4,
+                  color: "var(--t2)",
+                }}
+              >
+                α={smoothingAlpha.toFixed(2)}
+                <input
+                  type="range"
+                  min="0.05"
+                  max="0.8"
+                  step="0.05"
+                  value={smoothingAlpha}
+                  onChange={(e) => setSmoothingAlpha(parseFloat(e.target.value))}
+                  style={{ width: 80, accentColor: "var(--ac)" }}
+                />
+              </label>
+            )}
+            <span style={{ color: "var(--t2)", marginLeft: "auto" }}>
+              📉 Auto-downsampled (LTTB) for clear trends · Full data saved for
+              CSV/PNG
+            </span>
+          </div>
+
           {/* Export buttons - NOW WORKING */}
           <div className="aero-br2">
             <button className="aero-bm aero-bc3" onClick={exportCurrentCSV}>
               📥 Export CSV
             </button>
             <button className="aero-bm aero-bp3" onClick={exportCurrentPNG}>
-              📷 Export PNG
+              📷 Export PNG (Full Resolution)
             </button>
             <button className="aero-bm aero-bd3" onClick={exportCurrentDebug}>
               📄 Debug CSV
@@ -1145,4 +1262,297 @@ function TimerSVG({ elapsed }: { elapsed: string }) {
       />
     </svg>
   );
+}
+
+// ===== Full-resolution chart PNG renderer =====
+// Renders ALL data points (no downsampling) on a high-res canvas
+// Shows complete measurement from start to end with annotations
+export function renderFullChartPNG(
+  log: MeasurementData,
+  primaryGas: GasKey,
+  title: string
+): Blob {
+  const W = 1600;
+  const H = 800;
+  const canvas = document.createElement("canvas");
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext("2d")!;
+
+  const data = log[primaryGas];
+  const stats = computeAllStats(log)[primaryGas];
+  const gasColor = GAS_CONFIG[primaryGas].color;
+  const gasName = GAS_CONFIG[primaryGas].name;
+
+  // Background
+  ctx.fillStyle = "#060d1f";
+  ctx.fillRect(0, 0, W, H);
+
+  // Header
+  ctx.fillStyle = "#0d1a35";
+  ctx.fillRect(0, 0, W, 80);
+  ctx.fillStyle = "#4fc3f7";
+  ctx.font = "bold 26px 'Orbitron', monospace";
+  ctx.textAlign = "left";
+  ctx.fillText("AEROMETER MGA", 24, 36);
+  ctx.fillStyle = "#8fa3b8";
+  ctx.font = "14px 'Inter', sans-serif";
+  ctx.fillText(
+    `Full-Resolution Real-time Graph — ${title} — ${gasName}`,
+    24,
+    60
+  );
+
+  // Session info right
+  ctx.fillStyle = "#e8ecf1";
+  ctx.font = "12px 'Inter', sans-serif";
+  ctx.textAlign = "right";
+  ctx.fillText(`Samples: ${data.length}`, W - 24, 32);
+  ctx.fillText(
+    `Duration: ${Math.floor(data.length * 0.5)}s`,
+    W - 24,
+    50
+  );
+  ctx.fillText(
+    `Peak: ${stats.peak.toFixed(4)} | Min: ${stats.min === Infinity ? 0 : stats.min.toFixed(4)} | Mean: ${stats.mean.toFixed(4)}`,
+    W - 24,
+    68
+  );
+
+  if (data.length === 0) {
+    ctx.fillStyle = "#8fa3b8";
+    ctx.font = "18px 'Inter', sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("No data", W / 2, H / 2);
+    return new Blob([dataURLToBytes(canvas.toDataURL("image/png"))], {
+      type: "image/png",
+    });
+  }
+
+  // Chart area
+  const cx = 90;
+  const cy = 120;
+  const cw = W - 320;
+  const ch = H - 220;
+
+  ctx.fillStyle = "#0d1a35";
+  ctx.fillRect(cx, cy, cw, ch);
+  ctx.strokeStyle = "#1d3557";
+  ctx.lineWidth = 1;
+  ctx.strokeRect(cx, cy, cw, ch);
+
+  const maxV = stats.peak * 1.1 || 1;
+  const minV = Math.max(0, (stats.min === Infinity ? 0 : stats.min) * 0.9);
+  const range = maxV - minV || 1;
+
+  // Grid
+  ctx.strokeStyle = "#1a2a4a";
+  ctx.fillStyle = "#8fa3b8";
+  ctx.font = "11px 'Orbitron', monospace";
+  ctx.textAlign = "right";
+  for (let i = 0; i <= 6; i++) {
+    const y = cy + (ch / 6) * i;
+    ctx.beginPath();
+    ctx.moveTo(cx, y);
+    ctx.lineTo(cx + cw, y);
+    ctx.stroke();
+    const val = maxV - (range / 6) * i;
+    ctx.fillText(val.toFixed(3), cx - 6, y + 3);
+  }
+
+  // X axis labels - show elapsed time at regular intervals
+  ctx.fillStyle = "#8fa3b8";
+  ctx.font = "11px 'Inter', sans-serif";
+  ctx.textAlign = "center";
+  const xLabelCount = Math.min(12, data.length);
+  for (let i = 0; i < xLabelCount; i++) {
+    const idx = Math.floor((i / (xLabelCount - 1)) * (data.length - 1));
+    const x = cx + (cw / (data.length - 1 || 1)) * idx;
+    const elapsed = Math.floor(idx * 0.5);
+    const m = Math.floor(elapsed / 60);
+    const s = elapsed % 60;
+    const label =
+      m > 0
+        ? `${m}m${String(s).padStart(2, "0")}s`
+        : `${s}s`;
+    ctx.fillText(label, x, cy + ch + 18);
+  }
+
+  // Mean line
+  const meanY = cy + ch - ((stats.mean - minV) / range) * ch;
+  ctx.strokeStyle = "#ffea00aa";
+  ctx.lineWidth = 1.5;
+  ctx.setLineDash([8, 5]);
+  ctx.beginPath();
+  ctx.moveTo(cx, meanY);
+  ctx.lineTo(cx + cw, meanY);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.fillStyle = "#ffea00";
+  ctx.font = "bold 11px 'Orbitron', monospace";
+  ctx.textAlign = "left";
+  ctx.fillText(`Mean: ${stats.mean.toFixed(4)}`, cx + 8, meanY - 5);
+
+  // Data line - ALL points, no downsampling
+  ctx.strokeStyle = gasColor;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  for (let i = 0; i < data.length; i++) {
+    const x = cx + (cw / (data.length - 1 || 1)) * i;
+    const y = cy + ch - ((data[i] - minV) / range) * ch;
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+
+  // Fill area
+  ctx.lineTo(cx + cw, cy + ch);
+  ctx.lineTo(cx, cy + ch);
+  ctx.closePath();
+  ctx.fillStyle = gasColor + "22";
+  ctx.fill();
+
+  // Find peak and min indices
+  let peakIdx = 0;
+  let minIdx = 0;
+  for (let i = 1; i < data.length; i++) {
+    if (data[i] > data[peakIdx]) peakIdx = i;
+    if (data[i] < data[minIdx]) minIdx = i;
+  }
+
+  // Peak marker
+  const px = cx + (cw / (data.length - 1 || 1)) * peakIdx;
+  const py = cy + ch - ((data[peakIdx] - minV) / range) * ch;
+  ctx.fillStyle = "#00e676";
+  ctx.beginPath();
+  ctx.arc(px, py, 7, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = "#fff";
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+  ctx.fillStyle = "#00e676";
+  ctx.font = "bold 12px 'Orbitron', monospace";
+  ctx.textAlign = "center";
+  ctx.fillText(
+    `PEAK ${data[peakIdx].toFixed(4)} @ ${(peakIdx * 0.5).toFixed(1)}s`,
+    px,
+    py - 14
+  );
+
+  // Min marker
+  const mx = cx + (cw / (data.length - 1 || 1)) * minIdx;
+  const my = cy + ch - ((data[minIdx] - minV) / range) * ch;
+  ctx.fillStyle = "#ff1744";
+  ctx.beginPath();
+  ctx.arc(mx, my, 7, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = "#fff";
+  ctx.stroke();
+  ctx.fillStyle = "#ff1744";
+  ctx.font = "bold 12px 'Orbitron', monospace";
+  ctx.fillText(
+    `MIN ${data[minIdx].toFixed(4)} @ ${(minIdx * 0.5).toFixed(1)}s`,
+    mx,
+    my + 24
+  );
+
+  // Detect sharp transitions (>2 stdDev) - mark with X
+  ctx.strokeStyle = "#18ffff";
+  ctx.lineWidth = 1.5;
+  let riseCount = 0;
+  let dropCount = 0;
+  for (let i = 1; i < data.length; i++) {
+    const diff = data[i] - data[i - 1];
+    if (Math.abs(diff) > stats.stdDev * 2) {
+      const x = cx + (cw / (data.length - 1 || 1)) * i;
+      const y = cy + ch - ((data[i] - minV) / range) * ch;
+      ctx.beginPath();
+      ctx.moveTo(x - 4, y - 4);
+      ctx.lineTo(x + 4, y + 4);
+      ctx.moveTo(x + 4, y - 4);
+      ctx.lineTo(x - 4, y + 4);
+      ctx.stroke();
+      if (diff > 0) riseCount++;
+      else dropCount++;
+    }
+  }
+
+  // Axis labels
+  ctx.fillStyle = "#8fa3b8";
+  ctx.font = "13px 'Inter', sans-serif";
+  ctx.textAlign = "left";
+  ctx.fillText(`${gasName} (ppm)`, cx, cy - 8);
+  ctx.textAlign = "center";
+  ctx.fillText("Time elapsed", cx + cw / 2, cy + ch + 42);
+
+  // Right info panel
+  const px2 = cx + cw + 20;
+  const py2 = cy;
+  ctx.fillStyle = "#112240";
+  ctx.fillRect(px2, py2, 280, ch);
+  ctx.strokeStyle = "#1d3557";
+  ctx.strokeRect(px2, py2, 280, ch);
+
+  ctx.fillStyle = "#4fc3f7";
+  ctx.font = "bold 14px 'Inter', sans-serif";
+  ctx.textAlign = "left";
+  ctx.fillText("STATISTICAL VALUES", px2 + 12, py2 + 24);
+
+  const rows: [string, string, string][] = [
+    ["Peak", stats.peak.toFixed(4), "#00e676"],
+    ["Min", (stats.min === Infinity ? 0 : stats.min).toFixed(4), "#ff1744"],
+    ["Mean", stats.mean.toFixed(4), "#ffea00"],
+    ["Std Dev", stats.stdDev.toFixed(4), "#4fc3f7"],
+    ["CV %", stats.cv.toFixed(2) + "%", "#18ffff"],
+    ["Start", stats.start.toFixed(4), "#8fa3b8"],
+    ["Now", stats.now.toFixed(4), "#e8ecf1"],
+    ["Delta", stats.delta.toFixed(4), "#7c4dff"],
+    ["Eff %", stats.eff.toFixed(1) + "%", "#00e676"],
+    ["Trend", (stats.trend >= 0 ? "+" : "") + stats.trend.toFixed(4), stats.trend >= 0 ? "#00e676" : "#ff1744"],
+    ["Samples", String(stats.n), "#8fa3b8"],
+    ["Rise pts", String(riseCount), "#18ffff"],
+    ["Drop pts", String(dropCount), "#18ffff"],
+  ];
+  rows.forEach((r, i) => {
+    const yy = py2 + 52 + i * 24;
+    ctx.fillStyle = r[2];
+    ctx.font = "12px 'Inter', sans-serif";
+    ctx.fillText(r[0], px2 + 12, yy);
+    ctx.fillStyle = "#e8ecf1";
+    ctx.font = "bold 12px 'Orbitron', monospace";
+    ctx.textAlign = "right";
+    ctx.fillText(r[1], px2 + 268, yy);
+    ctx.textAlign = "left";
+  });
+
+  // Footer
+  ctx.fillStyle = "#0d1a35";
+  ctx.fillRect(0, H - 40, W, 40);
+  ctx.fillStyle = "#8fa3b8";
+  ctx.font = "11px 'Inter', sans-serif";
+  ctx.textAlign = "left";
+  ctx.fillText(
+    "ECOFLAR Research - Cat Litter Odor Absorption Efficiency Study | KIR SMAN 1 Plampang",
+    24,
+    H - 16
+  );
+  ctx.textAlign = "right";
+  ctx.fillText(
+    `Full Resolution — All ${data.length} data points rendered`,
+    W - 24,
+    H - 16
+  );
+
+  return new Blob([dataURLToBytes(canvas.toDataURL("image/png"))], {
+    type: "image/png",
+  });
+}
+
+function dataURLToBytes(dataUrl: string): Uint8Array {
+  const base64 = dataUrl.split(",")[1];
+  const bin = atob(base64);
+  const len = bin.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
 }

@@ -1,107 +1,257 @@
 import { MeasurementSession } from "./aero-types";
+import { GAS_CONFIG, GAS_KEYS } from "./aero-types";
 
-// Generate sensor CSV (Excel-compatible with BOM)
+// Generate sensor CSV (Excel-compatible with BOM + professional formatting)
+// Layout: Title section → Session info → Stats summary → Per-second data table
 export function generateSensorCSV(session: MeasurementSession): string {
   const BOM = "\uFEFF";
-  const header =
-    "No,Timestamp,NH3_ppm,CO2_ppm,CO_ppm,Alcohol_ppm,Temp_C,Humi_pct,ADC_raw,Vout_V,Rs_kOhm,Rs_R0_Ratio,Delta_NH3,Delta_CO2,Delta_CO,Delta_Alcohol\r\n";
-  let body = "";
+  const lines: string[] = [];
+  const primary = session.primaryGas;
+  const primaryName = GAS_CONFIG[primary].name;
+  const startDate = new Date(session.startTime);
+  const endDate = new Date(session.endTime);
+
+  // ===== TITLE SECTION =====
+  lines.push("=".repeat(80));
+  lines.push("AEROMETER MGA — Multi-Gas Analyzer — Sensor Data Report");
+  lines.push("KIR SMAN 1 Plampang — ECOFLAR Research");
+  lines.push("Cat Litter Odor Absorption Efficiency Study");
+  lines.push("=".repeat(80));
+  lines.push("");
+
+  // ===== SESSION INFORMATION =====
+  lines.push("--- SESSION INFORMATION ---");
+  lines.push(`Session ID,${session.id}`);
+  lines.push(`Start Time,${startDate.toLocaleString("id-ID")}`);
+  lines.push(`End Time,${endDate.toLocaleString("id-ID")}`);
+  lines.push(`Start (ISO),${session.startTime}`);
+  lines.push(`End (ISO),${session.endTime}`);
+  lines.push(`Duration (seconds),${session.durationSec}`);
+  lines.push(
+    `Duration (formatted),${Math.floor(session.durationSec / 60)}m ${session.durationSec % 60}s`
+  );
+  lines.push(`Total Samples,${session.data.ts.length}`);
+  lines.push(`Sample Interval,500 ms (2 Hz)`);
+  lines.push(`Primary Gas,${primaryName}`);
+  lines.push(
+    `Gases Monitored,"${session.gases.map((g) => GAS_CONFIG[g].name).join(", ")}"`
+  );
+  lines.push("");
+
+  // ===== STATISTICAL SUMMARY =====
+  lines.push("--- STATISTICAL SUMMARY (ALL GASES) ---");
+  lines.push("");
+  lines.push(
+    "Gas,Peak (ppm),Min (ppm),Mean (ppm),StdDev,CV%,Start,Now,Delta,Eff%,Trend,Samples"
+  );
+  GAS_KEYS.filter((g) => session.gases.includes(g)).forEach((gas) => {
+    const s = session.stats[gas];
+    lines.push(
+      [
+        GAS_CONFIG[gas].name,
+        s.peak.toFixed(4),
+        s.min === Infinity ? "0.0000" : s.min.toFixed(4),
+        s.mean.toFixed(4),
+        s.stdDev.toFixed(4),
+        s.cv.toFixed(2) + "%",
+        s.start.toFixed(4),
+        s.now.toFixed(4),
+        s.delta.toFixed(4),
+        s.eff.toFixed(2) + "%",
+        (s.trend >= 0 ? "+" : "") + s.trend.toFixed(4),
+        s.n,
+      ].join(",")
+    );
+  });
+  lines.push("");
+
+  // ===== FORMULAS REFERENCE =====
+  lines.push("--- MATHEMATICAL FORMULAS (Reference) ---");
+  lines.push("Peak,= MAX(all values)");
+  lines.push("Min,= MIN(all values)");
+  lines.push("Mean,= SUM(values) / COUNT(values)");
+  lines.push("StdDev,= SQRT(SUM((x - mean)^2) / (n - 1))");
+  lines.push("CV%,= (StdDev / Mean) * 100");
+  lines.push("Delta,= Peak - Min");
+  lines.push("Eff%,= (Peak - Min) / Peak * 100");
+  lines.push("Trend,= LastValue - FirstValue");
+  lines.push("");
+
+  // ===== PER-SECOND DATA TABLE =====
+  lines.push("--- PER-SECOND SENSOR DATA (Complete Record) ---");
+  lines.push("");
+  lines.push(
+    "No,Timestamp (ISO),Time (Local),Elapsed (s),NH3_ppm,CO2_ppm,CO_ppm,Alcohol_ppm,Temp_C,Humi_pct,ADC_raw,Vout_V,Rs_kOhm,Rs_R0_Ratio,Delta_NH3,Delta_CO2,Delta_CO,Delta_Alcohol,Status"
+  );
   const d = session.data;
   for (let i = 0; i < d.ts.length; i++) {
-    body +=
-      `${i + 1},` +
-      `"${d.ts[i]}",` +
-      `${fv(d.nh3[i], 4)},` +
-      `${fv(d.co2[i], 2)},` +
-      `${fv(d.co[i], 4)},` +
-      `${fv(d.alcohol[i], 4)},` +
-      `${fv(d.temp[i], 2)},` +
-      `${fv(d.humi[i], 2)},` +
-      `${fv(d.adc[i], 2)},` +
-      `${fv(d.vout[i], 5)},` +
-      `${fv(d.rs[i], 5)},` +
-      `${fv(d.ratio[i], 5)},` +
-      `${fv(d.dN[i], 4)},` +
-      `${fv(d.dC[i], 4)},` +
-      `${fv(d.dCo[i], 4)},` +
-      `${fv(d.dA[i], 4)}\r\n`;
+    const ts = new Date(d.ts[i]);
+    const elapsed = Math.floor(i * 0.5);
+    const localTime = ts.toLocaleTimeString("id-ID");
+    lines.push(
+      [
+        i + 1,
+        `"${d.ts[i]}"`,
+        `"${localTime}"`,
+        elapsed,
+        fv(d.nh3[i], 4),
+        fv(d.co2[i], 2),
+        fv(d.co[i], 4),
+        fv(d.alcohol[i], 4),
+        fv(d.temp[i], 2),
+        fv(d.humi[i], 2),
+        fv(d.adc[i], 2),
+        fv(d.vout[i], 5),
+        fv(d.rs[i], 5),
+        fv(d.ratio[i], 5),
+        fv(d.dN[i], 4),
+        fv(d.dC[i], 4),
+        fv(d.dCo[i], 4),
+        fv(d.dA[i], 4),
+        "MEASURED",
+      ].join(",")
+    );
   }
-  return BOM + header + body;
+  lines.push("");
+
+  // ===== FOOTER =====
+  lines.push("=".repeat(80));
+  lines.push(
+    `End of Report — ${d.ts.length} data points — Generated by Aerometer MGA Dashboard`
+  );
+  lines.push(
+    `Report generated at: ${new Date().toLocaleString("id-ID")}`
+  );
+  lines.push("=".repeat(80));
+
+  return BOM + lines.join("\r\n") + "\r\n";
 }
 
-// Generate debug CSV - includes all stats per gas + raw debug log lines
+// Generate debug CSV - comprehensive report with sections (Excel-friendly)
 export function generateDebugCSV(session: MeasurementSession): string {
   const BOM = "\uFEFF";
-  let out = "";
+  const lines: string[] = [];
 
-  // Section 1: Session metadata
-  out += "=== AEROMETER MGA - DEBUG REPORT ===\r\n";
-  out += `Session ID,${session.id}\r\n`;
-  out += `Start Time,${session.startTime}\r\n`;
-  out += `End Time,${session.endTime}\r\n`;
-  out += `Duration (sec),${session.durationSec}\r\n`;
-  out += `Primary Gas,${session.primaryGas}\r\n`;
-  out += `Gases Monitored,${session.gases.join("; ")}\r\n`;
-  out += `Total Samples,${session.data.ts.length}\r\n`;
-  out += "\r\n";
+  // ===== TITLE =====
+  lines.push("=".repeat(90));
+  lines.push("AEROMETER MGA — DEBUG & DIAGNOSTIC REPORT");
+  lines.push("KIR SMAN 1 Plampang — ECOFLAR Research");
+  lines.push("Complete sensor diagnostic data for engineering analysis");
+  lines.push("=".repeat(90));
+  lines.push("");
 
-  // Section 2: Statistical summary per gas
-  out += "=== STATISTICAL SUMMARY ===\r\n";
-  out +=
-    "Gas,Peak,Min,Mean,StdDev,CV%,Start,Now,Delta,Eff%,Trend,Samples\r\n";
-  (["nh3", "co2", "co", "alcohol"] as const).forEach((gas) => {
+  // ===== SECTION 1: SESSION METADATA =====
+  lines.push("=== SECTION 1: SESSION METADATA ===");
+  lines.push("Field,Value");
+  lines.push(`Session ID,${session.id}`);
+  lines.push(`Start Time,${session.startTime}`);
+  lines.push(`End Time,${session.endTime}`);
+  lines.push(`Duration (sec),${session.durationSec}`);
+  lines.push(`Primary Gas,${GAS_CONFIG[session.primaryGas].name}`);
+  lines.push(
+    `Gases Monitored,"${session.gases.map((g) => GAS_CONFIG[g].name).join(", ")}"`
+  );
+  lines.push(`Total Samples,${session.data.ts.length}`);
+  lines.push(
+    `Sampling Rate,2 Hz (500ms interval)`
+  );
+  lines.push("");
+
+  // ===== SECTION 2: STATISTICAL SUMMARY =====
+  lines.push("=== SECTION 2: STATISTICAL SUMMARY ===");
+  lines.push("");
+  lines.push(
+    "Gas,Peak,Min,Mean,StdDev,CV%,Start,Now,Delta,Eff%,Trend,Samples"
+  );
+  GAS_KEYS.filter((g) => session.gases.includes(g)).forEach((gas) => {
     const s = session.stats[gas];
-    out +=
-      `${gas.toUpperCase()},` +
-      `${s.peak.toFixed(4)},` +
-      `${s.min === Infinity ? 0 : s.min.toFixed(4)},` +
-      `${s.mean.toFixed(4)},` +
-      `${s.stdDev.toFixed(4)},` +
-      `${s.cv.toFixed(2)},` +
-      `${s.start.toFixed(4)},` +
-      `${s.now.toFixed(4)},` +
-      `${s.delta.toFixed(4)},` +
-      `${s.eff.toFixed(2)}%,` +
-      `${s.trend.toFixed(4)},` +
-      `${s.n}\r\n`;
+    lines.push(
+      [
+        GAS_CONFIG[gas].name,
+        s.peak.toFixed(4),
+        s.min === Infinity ? 0 : s.min.toFixed(4),
+        s.mean.toFixed(4),
+        s.stdDev.toFixed(4),
+        s.cv.toFixed(2),
+        s.start.toFixed(4),
+        s.now.toFixed(4),
+        s.delta.toFixed(4),
+        s.eff.toFixed(2),
+        s.trend.toFixed(4),
+        s.n,
+      ].join(",")
+    );
   });
-  out += "\r\n";
+  lines.push("");
 
-  // Section 3: Per-second debugging values
-  out += "=== PER-SECOND DEBUG DATA ===\r\n";
-  out +=
-    "Second,Timestamp,NH3,CO2,CO,Alcohol,Temp,Humi,ADC,Vout,Rs,Ratio,dNH3,dCO2,dCO,dAlcohol\r\n";
+  // ===== SECTION 3: ENVIRONMENTAL DATA =====
+  lines.push("=== SECTION 3: ENVIRONMENTAL CONDITIONS ===");
+  lines.push("");
+  if (session.data.temp.length > 0) {
+    const temps = session.data.temp;
+    const humis = session.data.humi;
+    const tMean = temps.reduce((a, b) => a + b, 0) / temps.length;
+    const hMean = humis.reduce((a, b) => a + b, 0) / humis.length;
+    lines.push("Parameter,Min,Mean,Max,Unit");
+    lines.push(
+      `Temperature,${Math.min(...temps).toFixed(2)},${tMean.toFixed(2)},${Math.max(...temps).toFixed(2)},°C`
+    );
+    lines.push(
+      `Humidity,${Math.min(...humis).toFixed(2)},${hMean.toFixed(2)},${Math.max(...humis).toFixed(2)},%`
+    );
+  }
+  lines.push("");
+
+  // ===== SECTION 4: RAW SENSOR DIAGNOSTICS =====
+  lines.push("=== SECTION 4: RAW SENSOR DIAGNOSTICS (Per-Sample) ===");
+  lines.push("");
+  lines.push(
+    "Sample,Timestamp,NH3_ppm,CO2_ppm,CO_ppm,Alcohol_ppm,Temp_C,Humi_pct,ADC_raw,Vout_V,Rs_kOhm,Rs_R0_Ratio,Delta_NH3,Delta_CO2,Delta_CO,Delta_Alcohol"
+  );
   const d = session.data;
   for (let i = 0; i < d.ts.length; i++) {
-    out +=
-      `${i + 1},` +
-      `"${d.ts[i]}",` +
-      `${fv(d.nh3[i], 4)},` +
-      `${fv(d.co2[i], 2)},` +
-      `${fv(d.co[i], 4)},` +
-      `${fv(d.alcohol[i], 4)},` +
-      `${fv(d.temp[i], 2)},` +
-      `${fv(d.humi[i], 2)},` +
-      `${fv(d.adc[i], 2)},` +
-      `${fv(d.vout[i], 5)},` +
-      `${fv(d.rs[i], 5)},` +
-      `${fv(d.ratio[i], 5)},` +
-      `${fv(d.dN[i], 4)},` +
-      `${fv(d.dC[i], 4)},` +
-      `${fv(d.dCo[i], 4)},` +
-      `${fv(d.dA[i], 4)}\r\n`;
+    lines.push(
+      [
+        i + 1,
+        `"${d.ts[i]}"`,
+        fv(d.nh3[i], 4),
+        fv(d.co2[i], 2),
+        fv(d.co[i], 4),
+        fv(d.alcohol[i], 4),
+        fv(d.temp[i], 2),
+        fv(d.humi[i], 2),
+        fv(d.adc[i], 2),
+        fv(d.vout[i], 5),
+        fv(d.rs[i], 5),
+        fv(d.ratio[i], 5),
+        fv(d.dN[i], 4),
+        fv(d.dC[i], 4),
+        fv(d.dCo[i], 4),
+        fv(d.dA[i], 4),
+      ].join(",")
+    );
   }
-  out += "\r\n";
+  lines.push("");
 
-  // Section 4: Raw serial monitor log
-  out += "=== SERIAL MONITOR LOG ===\r\n";
-  out += "Timestamp,Debug_Line\r\n";
+  // ===== SECTION 5: SERIAL MONITOR LOG =====
+  lines.push("=== SECTION 5: SERIAL MONITOR LOG ===");
+  lines.push("");
+  lines.push("Timestamp,Debug_Line");
   for (let i = 0; i < session.debugLog.length; i++) {
     const entry = session.debugLog[i];
-    out += `"${entry.t}","${entry.m.replace(/"/g, '""')}"\r\n`;
+    lines.push(`"${entry.t}","${entry.m.replace(/"/g, '""')}"`);
   }
+  lines.push("");
 
-  return BOM + out;
+  // ===== FOOTER =====
+  lines.push("=".repeat(90));
+  lines.push(
+    `End of Debug Report — ${d.ts.length} samples · ${session.debugLog.length} log lines`
+  );
+  lines.push(`Generated: ${new Date().toISOString()}`);
+  lines.push("=".repeat(90));
+
+  return BOM + lines.join("\r\n") + "\r\n";
 }
 
 function fv(v: number | undefined | null, digits: number): string {

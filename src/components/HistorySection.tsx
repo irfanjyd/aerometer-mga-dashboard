@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import {
   MeasurementSession,
   AIAnalysisResult,
@@ -367,7 +367,7 @@ export default function HistorySection({ history, setHistory }: Props) {
   );
 }
 
-// AI Image card with lazy render of the image preview
+// AI Image card with auto-preview generation on mount
 function AIImageCard({
   session,
   imgIndex,
@@ -380,20 +380,35 @@ function AIImageCard({
   onDownload: () => void;
 }) {
   const [preview, setPreview] = useState<string | null>(null);
+  const [generating, setGenerating] = useState(false);
 
-  function generatePreview() {
-    if (preview) return;
-    const results = generateAllImages(session, {
-      images: session.aiAnalysis!.images,
-      overallSummary: session.aiAnalysis!.overallSummary,
-      keyFindings: session.aiAnalysis!.keyFindings,
-    });
-    const blob = results[imgIndex]?.blob;
-    if (blob) {
-      const url = URL.createObjectURL(blob);
-      setPreview(url);
-    }
-  }
+  // Auto-generate preview on mount (staggered to avoid blocking)
+  useEffect(() => {
+    let cancelled = false;
+    setGenerating(true);
+    const timer = setTimeout(() => {
+      try {
+        const results = generateAllImages(session, {
+          images: session.aiAnalysis!.images,
+          overallSummary: session.aiAnalysis!.overallSummary,
+          keyFindings: session.aiAnalysis!.keyFindings,
+        });
+        const blob = results[imgIndex]?.blob;
+        if (blob && !cancelled) {
+          const url = URL.createObjectURL(blob);
+          setPreview(url);
+        }
+      } catch (e) {
+        console.error("Failed to generate preview for image", imgIndex, e);
+      } finally {
+        if (!cancelled) setGenerating(false);
+      }
+    }, imgIndex * 150 + 50);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [session, imgIndex]);
 
   return (
     <div className="aero-ai-img-card">
@@ -402,13 +417,6 @@ function AIImageCard({
           position: "relative",
           minHeight: "120px",
           background: "#0a0a1f",
-        }}
-        onMouseEnter={generatePreview}
-        ref={(el) => {
-          if (el && !preview) {
-            // auto-generate on mount via IntersectionObserver-free simple check
-            setTimeout(generatePreview, imgIndex * 60);
-          }
         }}
       >
         {preview ? (
