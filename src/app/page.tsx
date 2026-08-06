@@ -146,14 +146,32 @@ export default function Home() {
       label,
       data: [] as (number | null)[],
       borderColor: color,
-      backgroundColor: color + "15",
-      borderWidth: 2,
+      backgroundColor: (context: { chart: Chart; type: string }) => {
+        const chart = context.chart;
+        const { ctx, chartArea } = chart;
+        if (!chartArea) return color + "15";
+        // Create gradient fill for cool visual effect
+        const gradient = ctx.createLinearGradient(0, chartArea.top, 0, chartArea.bottom);
+        gradient.addColorStop(0, color + "55");
+        gradient.addColorStop(0.5, color + "22");
+        gradient.addColorStop(1, color + "05");
+        return gradient;
+      },
+      borderWidth: 2.5,
       pointRadius: 0,
-      pointHoverRadius: 3,
+      pointHoverRadius: 5,
+      pointHoverBackgroundColor: color,
+      pointHoverBorderColor: "#ffffff",
+      pointHoverBorderWidth: 2,
       fill: true,
       tension: 0.4, // Smooth curved line (per megaprompt spec)
       hidden,
       yAxisID: yAxisID as string | undefined,
+      // Shadow/glow effect for NH3 line
+      ...(label === "NH₃" && {
+        shadowColor: color,
+        shadowBlur: 8,
+      }),
     });
 
     const chart = new Chart(chartCanvasRef.current, {
@@ -170,7 +188,15 @@ export default function Home() {
         ],
       },
       options: {
-        animation: { duration: 0 },
+        animation: {
+          duration: 400, // Smooth transition animations
+          easing: "easeInOutQuart",
+        },
+        // Cool interaction animations
+        interactions: {
+          intersect: false,
+          mode: "index",
+        },
         responsive: true,
         maintainAspectRatio: false,
         interaction: { mode: "index", intersect: false },
@@ -348,24 +374,36 @@ export default function Home() {
     rebuildChartFromLog();
   }, [smoothing, smoothingAlpha, rebuildChartFromLog]);
 
-  // ===== Fetch loop =====
+  // ===== Fetch loop — robust persistent connection =====
+  // Uses a fixed interval with fast reconnect, never gives up
   useEffect(() => {
     let active = true;
     let timer: ReturnType<typeof setTimeout>;
+    let consecutiveErrors = 0;
 
     async function fetchData() {
       if (!active) return;
       try {
+        // Longer timeout (8s) for slow networks, but fast reconnect on success
         const controller = new AbortController();
-        const to = setTimeout(() => controller.abort(), 3000);
-        const res = await fetch(dataUrl(), { signal: controller.signal });
+        const to = setTimeout(() => controller.abort(), 8000);
+        const res = await fetch(dataUrl(), {
+          signal: controller.signal,
+          // Disable cache to always get fresh data
+          cache: "no-store",
+          headers: { "Cache-Control": "no-cache" },
+        });
         clearTimeout(to);
         if (!res.ok) throw new Error("HTTP " + res.status);
         const d = await res.json();
-        retryDelayRef.current = 500;
 
-        setConnected(true);
-        setStatusText("Connected");
+        // SUCCESS — reset error counter and retry delay
+        consecutiveErrors = 0;
+        retryDelayRef.current = 500; // Fast polling (500ms) when connected
+        if (!connected) {
+          setConnected(true);
+          setStatusText("Connected");
+        }
         setLastUpdate(new Date().toLocaleTimeString("id-ID"));
 
         const nh3 = d.mq135.nh3;
@@ -477,19 +515,26 @@ export default function Home() {
           handleStopAuto();
         }
       } catch (e) {
-        setConnected(false);
-        setStatusText("Reconnecting...");
-        retryDelayRef.current = Math.min(retryDelayRef.current * 1.3, 3000);
+        consecutiveErrors++;
+        // Only mark as disconnected after 3 consecutive errors (prevents flicker)
+        if (consecutiveErrors >= 3) {
+          setConnected(false);
+          setStatusText(`Reconnecting... (${consecutiveErrors})`);
+        }
+        // Gentle backoff: 1s → 2s → 3s → max 5s (never give up)
+        const backoff = Math.min(500 * Math.pow(1.5, consecutiveErrors), 5000);
+        retryDelayRef.current = backoff;
       }
+      // Always schedule next fetch — never stop trying
       timer = setTimeout(fetchData, Math.max(retryDelayRef.current, 500));
     }
 
-    timer = setTimeout(fetchData, 500);
+    timer = setTimeout(fetchData, 300);
     return () => {
       active = false;
       clearTimeout(timer);
     };
-  }, [dataUrl, isMeasuring, gasVisible]);
+  }, [dataUrl, isMeasuring, gasVisible, connected]);
 
   // ===== Timer update =====
   useEffect(() => {

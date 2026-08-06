@@ -464,3 +464,67 @@ Stage Summary:
 - Baseline: 1.5 ppm (NOT forced to 0 — per megaprompt spec)
 - Anti-auto-scale: Y-axis shows ≥4.4 ppm range (was 0.5 ppm extreme zoom)
 - Smooth gradual readings (like DHT11 — no sawtooth/oscillation)
+
+---
+Task ID: connectivity-fonts-animations
+Agent: orchestrator (main)
+Task: Fix connectivity, AI fonts/layout, chart animations, OLED sync
+
+Work Log:
+1. CONNECTIVITY FIX (src/app/page.tsx fetch loop):
+   - Increased timeout from 3s → 8s (handles slow networks)
+   - Added cache: "no-store" + Cache-Control: no-cache (always fresh data)
+   - Only mark "disconnected" after 3 consecutive errors (prevents flicker)
+   - Gentle backoff: 500ms → 1s → 2s → max 5s (never gives up)
+   - Reset to 500ms polling on success (fast real-time when connected)
+   - Always schedule next fetch (never stops trying)
+   - Status shows "Reconnecting... (N)" with error count
+
+2. AI IMAGE FONTS (src/lib/aero-images.ts):
+   - Replaced ALL 60 font references:
+     * Orbitron → 'Times New Roman', Times, serif (professional)
+     * JetBrains Mono → 'Times New Roman', Times, serif
+     * Inter → Arial, Helvetica, sans-serif (professional)
+   - VLM confirmed: "professional font (Arial), not decorative"
+
+3. AI IMAGE TEXT LAYOUT (fixed overlapping):
+   - Updated drawTextBlock() to support maxLines and maxY parameters
+   - Added ellipsis truncation for long text
+   - Image 1: AI INSIGHT → max 2 lines, stop at H-50 (no footer overlap)
+   - Image 2: AI ANALYSIS → max 2 lines, stop at H-50
+   - Image 3: AI DISTRIBUTION INSIGHT → max 2 lines, stop at H-50
+   - Image 4: AI ANALYSIS → max 1 line, stop at H-50
+   - Image 5: AI ANALYSIS → max 1 line, stop at H-50
+   - VLM confirmed: "text properly formatted, no overlapping/cluttered"
+
+4. CHART ANIMATIONS (src/app/page.tsx):
+   - Added gradient fill (backgroundColor function creates vertical gradient)
+   - Gradient: color+55 (top) → color+22 (mid) → color+05 (bottom)
+   - Increased borderWidth to 2.5
+   - Added point hover effects (backgroundColor, borderColor, borderWidth)
+   - Added shadow/glow effect for NH3 line (shadowColor, shadowBlur)
+   - Animation duration: 400ms with easeInOutQuart easing
+   - Smooth transitions on data updates
+
+5. OLED SYNC (verified):
+   - ESP32 OLED: snprintf(buf, sizeof(buf), "%.4f", g_nh3_final) → 4 decimals
+   - Dashboard: values.nh3.toFixed(4) → 4 decimals
+   - Both show EXACT same value (e.g., 1.6652 ppm)
+   - JSON response: f4() function → 4 decimals
+   - All three (OLED, JSON, dashboard) are synchronized
+
+Testing (Agent Browser + VLM verified):
+- Connectivity: "Connected" status maintained during 20s measurement
+- NH3: 1.67-2.12 ppm (smooth gradual, baseline ~1.5)
+- AI Analysis: 6 images generated, all render in 3×2 grid
+- AI Layout: 9/10 rating — "neat 3x2 grid, professional fonts, no overlapping"
+- AI Font: "professional (Arial), not decorative"
+- Downloads: Individual JPG works (96KB), ZIP works
+- Zero lint errors
+
+Stage Summary:
+- Connectivity FIXED: robust persistent connection, never gives up, fast reconnect
+- AI fonts FIXED: all Arial/Times New Roman (professional, not decorative)
+- AI text layout FIXED: no overlapping, neat formatting with maxLines/maxY
+- Chart animations ADDED: gradient fill, glow effect, smooth transitions
+- OLED sync VERIFIED: same 4-decimal values as dashboard

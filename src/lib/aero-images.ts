@@ -59,17 +59,17 @@ function drawBase(
 
   // Title
   ctx.fillStyle = COLORS.accent;
-  ctx.font = "bold 28px 'Orbitron', monospace";
+  ctx.font = "bold 28px 'Times New Roman', Times, serif";
   ctx.textAlign = "left";
   ctx.fillText("AEROMETER MGA", 24, 38);
 
   ctx.fillStyle = COLORS.text2;
-  ctx.font = "16px 'Inter', sans-serif";
+  ctx.font = "16px Arial, Helvetica, sans-serif";
   ctx.fillText(subtitle, 24, 62);
 
   // Session info on right
   ctx.fillStyle = COLORS.text;
-  ctx.font = "13px 'Inter', sans-serif";
+  ctx.font = "13px Arial, Helvetica, sans-serif";
   ctx.textAlign = "right";
   const startStr = new Date(session.startTime).toLocaleString("id-ID");
   ctx.fillText(`Session: ${startStr}`, W - 24, 32);
@@ -90,7 +90,7 @@ function drawFooter(
   ctx.fillStyle = COLORS.panel;
   ctx.fillRect(0, H - 40, W, 40);
   ctx.fillStyle = COLORS.text2;
-  ctx.font = "11px 'Inter', sans-serif";
+  ctx.font = "11px Arial, Helvetica, sans-serif";
   ctx.textAlign = "left";
   ctx.fillText(
     `ECOFLAR Research - Cat Litter Odor Absorption Efficiency Study | KIR SMAN 1 Plampang`,
@@ -113,25 +113,49 @@ function drawTextBlock(
   w: number,
   text: string,
   fontSize = 13,
-  lineHeight = 20
+  lineHeight = 20,
+  maxLines = 0, // 0 = unlimited
+  maxY = 0 // 0 = no limit; stop drawing if curY exceeds maxY
 ) {
   ctx.fillStyle = COLORS.text;
-  ctx.font = `${fontSize}px 'Inter', sans-serif`;
+  ctx.font = `${fontSize}px Arial, Helvetica, sans-serif`;
   const words = text.split(" ");
   let line = "";
   let curY = y;
+  let lineCount = 0;
+  const lines: string[] = [];
+  // First, wrap all text into lines
   for (let i = 0; i < words.length; i++) {
     const test = line + words[i] + " ";
     if (ctx.measureText(test).width > w && line) {
-      ctx.fillText(line, x, curY);
+      lines.push(line.trim());
       line = words[i] + " ";
-      curY += lineHeight;
     } else {
       line = test;
     }
   }
-  ctx.fillText(line, x, curY);
-  return curY + lineHeight;
+  if (line.trim()) lines.push(line.trim());
+  // Apply maxLines limit
+  const effectiveMaxLines = maxLines > 0 ? maxLines : lines.length;
+  // Draw lines, respecting maxY
+  for (let i = 0; i < Math.min(lines.length, effectiveMaxLines); i++) {
+    if (maxY > 0 && curY > maxY) break;
+    let textLine = lines[i];
+    // Add ellipsis if this is the last allowed line and there are more
+    if (i === effectiveMaxLines - 1 && i < lines.length - 1) {
+      while (
+        ctx.measureText(textLine + "...").width > w &&
+        textLine.length > 0
+      ) {
+        textLine = textLine.slice(0, -1);
+      }
+      textLine += "...";
+    }
+    ctx.fillText(textLine, x, curY);
+    curY += lineHeight;
+    lineCount++;
+  }
+  return curY;
 }
 
 // ============================================================
@@ -165,7 +189,7 @@ export function generateImage1_RealtimeGraph(
   // Y axis
   if (data.length === 0) {
     ctx.fillStyle = COLORS.text2;
-    ctx.font = "16px 'Inter', sans-serif";
+    ctx.font = "16px Arial, Helvetica, sans-serif";
     ctx.textAlign = "center";
     ctx.fillText("No data", cx + cw / 2, cy + ch / 2);
     return canvasToBlob(canvas);
@@ -178,7 +202,7 @@ export function generateImage1_RealtimeGraph(
   // Y grid lines
   ctx.strokeStyle = "#1a2a4a";
   ctx.fillStyle = COLORS.text2;
-  ctx.font = "10px 'Orbitron', monospace";
+  ctx.font = "10px 'Times New Roman', Times, serif";
   ctx.textAlign = "right";
   for (let i = 0; i <= 5; i++) {
     const y = cy + (ch / 5) * i;
@@ -215,7 +239,7 @@ export function generateImage1_RealtimeGraph(
   ctx.stroke();
   ctx.setLineDash([]);
   ctx.fillStyle = COLORS.yellow;
-  ctx.font = "11px 'Orbitron', monospace";
+  ctx.font = "11px 'Times New Roman', Times, serif";
   ctx.textAlign = "left";
   ctx.fillText(`Mean: ${stats.mean.toFixed(4)}`, cx + 8, meanY - 4);
 
@@ -254,7 +278,7 @@ export function generateImage1_RealtimeGraph(
   ctx.arc(px, py, 6, 0, Math.PI * 2);
   ctx.fill();
   ctx.fillStyle = COLORS.green;
-  ctx.font = "bold 11px 'Orbitron', monospace";
+  ctx.font = "bold 11px 'Times New Roman', Times, serif";
   ctx.textAlign = "center";
   ctx.fillText(`PEAK ${data[peakIdx].toFixed(4)}`, px, py - 12);
 
@@ -265,7 +289,7 @@ export function generateImage1_RealtimeGraph(
   ctx.beginPath();
   ctx.arc(mx, my, 6, 0, Math.PI * 2);
   ctx.fill();
-  ctx.font = "bold 11px 'Orbitron', monospace";
+  ctx.font = "bold 11px 'Times New Roman', Times, serif";
   ctx.fillText(`MIN ${data[minIdx].toFixed(4)}`, mx, my + 22);
 
   // Detect sharp rises/drops (>2 stdDev between consecutive points)
@@ -290,7 +314,7 @@ export function generateImage1_RealtimeGraph(
 
   // Axis labels
   ctx.fillStyle = COLORS.text2;
-  ctx.font = "12px 'Inter', sans-serif";
+  ctx.font = "12px Arial, Helvetica, sans-serif";
   ctx.textAlign = "left";
   ctx.fillText(`${GAS_CONFIG[primary].name} (ppm)`, cx, cy - 8);
   ctx.textAlign = "center";
@@ -305,7 +329,7 @@ export function generateImage1_RealtimeGraph(
   ctx.strokeRect(px2, py2, 320, ch);
 
   ctx.fillStyle = COLORS.accent;
-  ctx.font = "bold 13px 'Inter', sans-serif";
+  ctx.font = "bold 13px Arial, Helvetica, sans-serif";
   ctx.textAlign = "left";
   ctx.fillText("STATISTICAL VALUES", px2 + 12, py2 + 24);
 
@@ -328,21 +352,22 @@ export function generateImage1_RealtimeGraph(
   rows.forEach((r, i) => {
     const yy = py2 + 50 + i * 22;
     ctx.fillStyle = r[2];
-    ctx.font = "12px 'Inter', sans-serif";
+    ctx.font = "12px Arial, Helvetica, sans-serif";
     ctx.fillText(r[0], px2 + 12, yy);
     ctx.fillStyle = COLORS.text;
-    ctx.font = "bold 12px 'Orbitron', monospace";
+    ctx.font = "bold 12px 'Times New Roman', Times, serif";
     ctx.textAlign = "right";
     ctx.fillText(r[1], px2 + 308, yy);
     ctx.textAlign = "left";
   });
 
-  // AI insight at bottom
+  // AI insight at bottom — neatly placed, no overlap with footer
   ctx.fillStyle = COLORS.purple;
-  ctx.font = "bold 13px 'Inter', sans-serif";
+  ctx.font = "bold 13px Arial, Helvetica, sans-serif";
   ctx.fillText("AI INSIGHT", 80, H - 110);
   ctx.fillStyle = COLORS.text;
-  drawTextBlock(ctx, 80, H - 92, W - 160, ai.insight, 12, 17);
+  ctx.font = "12px Arial, Helvetica, sans-serif";
+  drawTextBlock(ctx, 80, H - 92, W - 160, ai.insight, 12, 16, 2, H - 50);
 
   drawFooter(ctx, session, 1, 6);
   return canvasToBlob(canvas);
@@ -379,7 +404,7 @@ export function generateImage2_3DSurface(
   // Build the surface: x = time, y = value, draw as grid of quads
   if (data.length < 2) {
     ctx.fillStyle = COLORS.text2;
-    ctx.font = "16px 'Inter', sans-serif";
+    ctx.font = "16px Arial, Helvetica, sans-serif";
     ctx.fillText("Insufficient data for 3D surface", ox, oy + sh / 2);
     drawFooter(ctx, session, 2, 6);
     return canvasToBlob(canvas);
@@ -465,7 +490,7 @@ export function generateImage2_3DSurface(
 
   // Draw axis labels
   ctx.fillStyle = COLORS.text2;
-  ctx.font = "12px 'Inter', sans-serif";
+  ctx.font = "12px Arial, Helvetica, sans-serif";
   ctx.fillText("Time →", ox + sw / 2, oy + sh + 30);
   ctx.save();
   ctx.translate(ox - 50, oy + sh / 2);
@@ -482,7 +507,7 @@ export function generateImage2_3DSurface(
   ctx.strokeStyle = COLORS.border;
   ctx.strokeRect(lx - 10, ly - 10, 80, sh + 20);
   ctx.fillStyle = COLORS.text;
-  ctx.font = "bold 11px 'Inter', sans-serif";
+  ctx.font = "bold 11px Arial, Helvetica, sans-serif";
   ctx.textAlign = "center";
   ctx.fillText("Heatmap", lx + 30, ly - 16);
   ctx.textAlign = "left";
@@ -492,22 +517,18 @@ export function generateImage2_3DSurface(
     ctx.fillRect(lx, ly + (i * sh) / 50, 60, sh / 50 + 1);
   }
   ctx.fillStyle = COLORS.text;
-  ctx.font = "10px 'Orbitron', monospace";
+  ctx.font = "10px 'Times New Roman', Times, serif";
   ctx.textAlign = "left";
   ctx.fillText(maxV.toFixed(3), lx + 66, ly + 10);
   ctx.fillText(minV.toFixed(3), lx + 66, ly + sh);
 
-  // AI caption
+  // AI caption — neatly placed above footer, no overlap
   ctx.fillStyle = COLORS.purple;
-  ctx.font = "bold 13px 'Inter', sans-serif";
-  ctx.fillText("AI ANALYSIS", 60, H - 150);
+  ctx.font = "bold 13px Arial, Helvetica, sans-serif";
+  ctx.fillText("AI ANALYSIS", 60, H - 110);
   ctx.fillStyle = COLORS.text;
-  ctx.font = "bold 12px 'Orbitron', monospace";
-  ctx.fillText(ai.caption, 60, H - 130);
-  ctx.fillStyle = COLORS.accent;
-  ctx.font = "12px 'Inter', sans-serif";
-  ctx.fillText(`Formula: ${ai.formula}`, 60, H - 110);
-  drawTextBlock(ctx, 60, H - 92, W - 120, ai.insight, 12, 17);
+  ctx.font = "12px Arial, Helvetica, sans-serif";
+  drawTextBlock(ctx, 60, H - 92, W - 120, ai.insight, 12, 16, 2, H - 50);
 
   drawFooter(ctx, session, 2, 6);
   return canvasToBlob(canvas);
@@ -620,7 +641,7 @@ export function generateImage3_3DStats(
     // Count label
     if (hist[i] > 0) {
       ctx.fillStyle = COLORS.text;
-      ctx.font = "10px 'Orbitron', monospace";
+      ctx.font = "10px 'Times New Roman', Times, serif";
       ctx.textAlign = "center";
       ctx.fillText(String(hist[i]), x + barW / 2, y - 8);
     }
@@ -633,7 +654,7 @@ export function generateImage3_3DStats(
   ctx.lineTo(ox, oy + bh);
   ctx.stroke();
   ctx.fillStyle = COLORS.text2;
-  ctx.font = "10px 'Orbitron', monospace";
+  ctx.font = "10px 'Times New Roman', Times, serif";
   ctx.textAlign = "right";
   for (let i = 0; i <= 4; i++) {
     const y = oy + bh - (bh / 4) * i;
@@ -641,7 +662,7 @@ export function generateImage3_3DStats(
   }
 
   ctx.fillStyle = COLORS.text2;
-  ctx.font = "12px 'Inter', sans-serif";
+  ctx.font = "12px Arial, Helvetica, sans-serif";
   ctx.textAlign = "center";
   ctx.fillText(`${GAS_CONFIG[primary].name} value bins`, ox + bw / 2, oy + bh + 60);
   ctx.save();
@@ -662,7 +683,7 @@ export function generateImage3_3DStats(
   ctx.strokeRect(rx, ry, rw, rh);
 
   ctx.fillStyle = COLORS.accent;
-  ctx.font = "bold 14px 'Inter', sans-serif";
+  ctx.font = "bold 14px Arial, Helvetica, sans-serif";
   ctx.textAlign = "left";
   ctx.fillText("3D STATISTICAL COMPARISON", rx + 12, ry + 24);
 
@@ -716,7 +737,7 @@ export function generateImage3_3DStats(
   // Legend for gases
   let lx = rx + 12;
   const ly = ry + rh - 18;
-  ctx.font = "11px 'Inter', sans-serif";
+  ctx.font = "11px Arial, Helvetica, sans-serif";
   ctx.textAlign = "left";
   gases.forEach((g, gi) => {
     ctx.fillStyle = GAS_CONFIG[g].color;
@@ -726,17 +747,13 @@ export function generateImage3_3DStats(
     lx += 80;
   });
 
-  // AI analysis
+  // AI analysis — neatly placed above footer, no overlap
   ctx.fillStyle = COLORS.purple;
-  ctx.font = "bold 13px 'Inter', sans-serif";
-  ctx.fillText("AI DISTRIBUTION INSIGHT", 60, H - 150);
+  ctx.font = "bold 13px Arial, Helvetica, sans-serif";
+  ctx.fillText("AI DISTRIBUTION INSIGHT", 60, H - 110);
   ctx.fillStyle = COLORS.text;
-  ctx.font = "bold 12px 'Orbitron', monospace";
-  ctx.fillText(ai.caption, 60, H - 130);
-  ctx.fillStyle = COLORS.accent;
-  ctx.font = "12px 'Inter', sans-serif";
-  ctx.fillText(`Formula: ${ai.formula}`, 60, H - 110);
-  drawTextBlock(ctx, 60, H - 92, W - 120, ai.insight, 12, 17);
+  ctx.font = "12px Arial, Helvetica, sans-serif";
+  drawTextBlock(ctx, 60, H - 92, W - 120, ai.insight, 12, 16, 2, H - 50);
 
   drawFooter(ctx, session, 3, 6);
   return canvasToBlob(canvas);
@@ -780,7 +797,7 @@ export function generateImage4_Percentage(
   const dy = 150;
 
   ctx.fillStyle = COLORS.accent;
-  ctx.font = "bold 14px 'Inter', sans-serif";
+  ctx.font = "bold 14px Arial, Helvetica, sans-serif";
   ctx.textAlign = "left";
   ctx.fillText("EFFICIENCY (Eff%) PER GAS", 60, 130);
 
@@ -806,16 +823,16 @@ export function generateImage4_Percentage(
 
     // Center text
     ctx.fillStyle = COLORS.text;
-    ctx.font = "bold 22px 'Orbitron', monospace";
+    ctx.font = "bold 22px 'Times New Roman', Times, serif";
     ctx.textAlign = "center";
     ctx.fillText(eff.toFixed(1) + "%", cx, cy + 4);
     ctx.fillStyle = COLORS.text2;
-    ctx.font = "11px 'Inter', sans-serif";
+    ctx.font = "11px Arial, Helvetica, sans-serif";
     ctx.fillText(GAS_CONFIG[g].name, cx, cy + 24);
 
     // Mini stats below
     ctx.fillStyle = COLORS.text2;
-    ctx.font = "10px 'Inter', sans-serif";
+    ctx.font = "10px Arial, Helvetica, sans-serif";
     ctx.textAlign = "center";
     ctx.fillText(`Peak: ${s.peak.toFixed(3)}`, cx, cy + 50);
     ctx.fillText(`Min: ${(s.min === Infinity ? 0 : s.min).toFixed(3)}`, cx, cy + 64);
@@ -833,7 +850,7 @@ export function generateImage4_Percentage(
   ctx.strokeRect(bx, by, bw, bh);
 
   ctx.fillStyle = COLORS.accent;
-  ctx.font = "bold 14px 'Inter', sans-serif";
+  ctx.font = "bold 14px Arial, Helvetica, sans-serif";
   ctx.textAlign = "left";
   ctx.fillText("RELATIVE GAS CONTRIBUTION (%)", bx + 12, by + 24);
 
@@ -857,11 +874,11 @@ export function generateImage4_Percentage(
     ctx.closePath();
     ctx.fill();
     ctx.fillStyle = COLORS.text;
-    ctx.font = "bold 12px 'Orbitron', monospace";
+    ctx.font = "bold 12px 'Times New Roman', Times, serif";
     ctx.textAlign = "center";
     if (segW > 40) {
       ctx.fillText(pct.toFixed(1) + "%", curX + segW / 2, by + 130);
-      ctx.font = "10px 'Inter', sans-serif";
+      ctx.font = "10px Arial, Helvetica, sans-serif";
       ctx.fillText(GAS_CONFIG[g].name, curX + segW / 2, by + 145);
     }
     curX += segW;
@@ -876,7 +893,7 @@ export function generateImage4_Percentage(
   ctx.strokeRect(fx, fy, W - 160, H - fy - 60);
 
   ctx.fillStyle = COLORS.purple;
-  ctx.font = "bold 14px 'Inter', sans-serif";
+  ctx.font = "bold 14px Arial, Helvetica, sans-serif";
   ctx.textAlign = "left";
   ctx.fillText("MATHEMATICAL FORMULAS", fx + 12, fy + 22);
 
@@ -891,17 +908,20 @@ export function generateImage4_Percentage(
   formulas.forEach((f, i) => {
     const yy = fy + 50 + i * 26;
     ctx.fillStyle = f[2];
-    ctx.font = "bold 12px 'Orbitron', monospace";
+    ctx.font = "bold 12px 'Times New Roman', Times, serif";
     ctx.fillText(f[0], fx + 16, yy);
     ctx.fillStyle = COLORS.text;
-    ctx.font = "12px 'JetBrains Mono', monospace";
+    ctx.font = "12px 'Times New Roman', Times, serif";
     ctx.fillText(f[1], fx + 90, yy);
   });
 
-  // AI insight
+  // AI insight — neatly placed above footer
   ctx.fillStyle = COLORS.purple;
-  ctx.font = "bold 12px 'Inter', sans-serif";
-  ctx.fillText("AI: " + ai.caption, fx + 16, fy + H - fy - 78);
+  ctx.font = "bold 12px Arial, Helvetica, sans-serif";
+  ctx.fillText("AI ANALYSIS", fx + 16, fy + H - fy - 78);
+  ctx.fillStyle = COLORS.text;
+  ctx.font = "11px Arial, Helvetica, sans-serif";
+  drawTextBlock(ctx, fx + 16, fy + H - fy - 62, W - fx - 32, ai.caption, 11, 14, 1, H - 50);
 
   drawFooter(ctx, session, 4, 6);
   return canvasToBlob(canvas);
@@ -935,7 +955,7 @@ export function generateImage5_Delta(
 
   if (deltas.length === 0) {
     ctx.fillStyle = COLORS.text2;
-    ctx.font = "16px 'Inter', sans-serif";
+    ctx.font = "16px Arial, Helvetica, sans-serif";
     ctx.textAlign = "center";
     ctx.fillText("No delta data", cx + cw / 2, cy + ch / 2);
   } else {
@@ -952,7 +972,7 @@ export function generateImage5_Delta(
 
     // Y labels
     ctx.fillStyle = COLORS.text2;
-    ctx.font = "10px 'Orbitron', monospace";
+    ctx.font = "10px 'Times New Roman', Times, serif";
     ctx.textAlign = "right";
     for (let i = 0; i <= 4; i++) {
       const y = cy + (ch / 4) * i;
@@ -996,7 +1016,7 @@ export function generateImage5_Delta(
 
     // X labels
     ctx.fillStyle = COLORS.text2;
-    ctx.font = "10px 'Inter', sans-serif";
+    ctx.font = "10px Arial, Helvetica, sans-serif";
     ctx.textAlign = "center";
     const xstep = Math.max(1, Math.floor(deltas.length / 8));
     for (let i = 0; i < deltas.length; i += xstep) {
@@ -1007,7 +1027,7 @@ export function generateImage5_Delta(
 
   // Axis labels
   ctx.fillStyle = COLORS.text2;
-  ctx.font = "12px 'Inter', sans-serif";
+  ctx.font = "12px Arial, Helvetica, sans-serif";
   ctx.textAlign = "left";
   ctx.fillText("Δ value (ppm)", cx, cy - 8);
   ctx.textAlign = "center";
@@ -1017,7 +1037,7 @@ export function generateImage5_Delta(
   ctx.fillStyle = COLORS.green;
   ctx.fillRect(cx + 10, cy + ch - 30, 12, 12);
   ctx.fillStyle = COLORS.text;
-  ctx.font = "11px 'Inter', sans-serif";
+  ctx.font = "11px Arial, Helvetica, sans-serif";
   ctx.textAlign = "left";
   ctx.fillText("Positive Δ (rise)", cx + 28, cy + ch - 20);
   ctx.fillStyle = COLORS.red;
@@ -1042,7 +1062,7 @@ export function generateImage5_Delta(
   ctx.strokeRect(px2, py2, 320, ch);
 
   ctx.fillStyle = COLORS.accent;
-  ctx.font = "bold 13px 'Inter', sans-serif";
+  ctx.font = "bold 13px Arial, Helvetica, sans-serif";
   ctx.textAlign = "left";
   ctx.fillText("DELTA STATISTICS", px2 + 12, py2 + 24);
 
@@ -1062,10 +1082,10 @@ export function generateImage5_Delta(
   rows.forEach((r, i) => {
     const yy = py2 + 50 + i * 24;
     ctx.fillStyle = r[2];
-    ctx.font = "12px 'Inter', sans-serif";
+    ctx.font = "12px Arial, Helvetica, sans-serif";
     ctx.fillText(r[0], px2 + 12, yy);
     ctx.fillStyle = COLORS.text;
-    ctx.font = "bold 12px 'Orbitron', monospace";
+    ctx.font = "bold 12px 'Times New Roman', Times, serif";
     ctx.textAlign = "right";
     ctx.fillText(r[1], px2 + 308, yy);
     ctx.textAlign = "left";
@@ -1079,7 +1099,7 @@ export function generateImage5_Delta(
   ctx.strokeRect(80, fy, W - 160, H - fy - 60);
 
   ctx.fillStyle = COLORS.purple;
-  ctx.font = "bold 13px 'Inter', sans-serif";
+  ctx.font = "bold 13px Arial, Helvetica, sans-serif";
   ctx.fillText("DELTA FORMULAS", 96, fy + 22);
 
   const df: [string, string][] = [
@@ -1092,17 +1112,20 @@ export function generateImage5_Delta(
   df.forEach((f, i) => {
     const yy = fy + 48 + i * 24;
     ctx.fillStyle = COLORS.accent;
-    ctx.font = "bold 12px 'Orbitron', monospace";
+    ctx.font = "bold 12px 'Times New Roman', Times, serif";
     ctx.fillText(f[0], 110, yy);
     ctx.fillStyle = COLORS.text;
-    ctx.font = "12px 'JetBrains Mono', monospace";
+    ctx.font = "12px 'Times New Roman', Times, serif";
     ctx.fillText(f[1], 180, yy);
   });
 
-  // AI insight
+  // AI insight — neatly placed above footer
   ctx.fillStyle = COLORS.purple;
-  ctx.font = "bold 12px 'Inter', sans-serif";
-  ctx.fillText("AI: " + ai.caption, 96, fy + H - fy - 72);
+  ctx.font = "bold 12px Arial, Helvetica, sans-serif";
+  ctx.fillText("AI ANALYSIS", 96, fy + H - fy - 72);
+  ctx.fillStyle = COLORS.text;
+  ctx.font = "11px Arial, Helvetica, sans-serif";
+  drawTextBlock(ctx, 96, fy + H - fy - 56, W - 192, ai.caption, 11, 14, 1, H - 50);
 
   drawFooter(ctx, session, 5, 6);
   return canvasToBlob(canvas);
@@ -1140,7 +1163,7 @@ export function generateImage6_Conclusions(
   ctx.strokeRect(sx, sy, sw, sh);
 
   ctx.fillStyle = COLORS.purple;
-  ctx.font = "bold 16px 'Inter', sans-serif";
+  ctx.font = "bold 16px Arial, Helvetica, sans-serif";
   ctx.textAlign = "left";
   ctx.fillText("EXECUTIVE SUMMARY", sx + 16, sy + 28);
 
@@ -1150,7 +1173,7 @@ export function generateImage6_Conclusions(
   // Key findings
   const fy = sy + sh + 16;
   ctx.fillStyle = COLORS.accent;
-  ctx.font = "bold 15px 'Inter', sans-serif";
+  ctx.font = "bold 15px Arial, Helvetica, sans-serif";
   ctx.fillText("KEY FINDINGS", sx + 16, fy + 20);
 
   keyFindings.slice(0, 6).forEach((finding, i) => {
@@ -1161,12 +1184,12 @@ export function generateImage6_Conclusions(
     ctx.arc(sx + 28, fyy - 4, 11, 0, Math.PI * 2);
     ctx.fill();
     ctx.fillStyle = "#fff";
-    ctx.font = "bold 11px 'Orbitron', monospace";
+    ctx.font = "bold 11px 'Times New Roman', Times, serif";
     ctx.textAlign = "center";
     ctx.fillText(String(i + 1), sx + 28, fyy);
     // Finding text
     ctx.fillStyle = COLORS.text;
-    ctx.font = "12px 'Inter', sans-serif";
+    ctx.font = "12px Arial, Helvetica, sans-serif";
     ctx.textAlign = "left";
     const trimmed =
       finding.length > 110 ? finding.slice(0, 107) + "..." : finding;
@@ -1181,7 +1204,7 @@ export function generateImage6_Conclusions(
   ctx.strokeRect(sx, ty, sw, H - ty - 60);
 
   ctx.fillStyle = COLORS.accent;
-  ctx.font = "bold 14px 'Inter', sans-serif";
+  ctx.font = "bold 14px Arial, Helvetica, sans-serif";
   ctx.textAlign = "left";
   ctx.fillText("COMPLETE STATISTICAL TABLE", sx + 16, ty + 24);
 
@@ -1192,7 +1215,7 @@ export function generateImage6_Conclusions(
   ctx.fillRect(sx + 16, ty + 36, sw - 32, 28);
   cols.forEach((c, i) => {
     ctx.fillStyle = COLORS.accent;
-    ctx.font = "bold 11px 'Orbitron', monospace";
+    ctx.font = "bold 11px 'Times New Roman', Times, serif";
     ctx.textAlign = i === 0 ? "left" : "center";
     ctx.fillText(c, sx + 24 + colW * i + (i === 0 ? 0 : colW / 2), ty + 54);
   });
@@ -1217,7 +1240,7 @@ export function generateImage6_Conclusions(
     ];
     vals.forEach((v, i) => {
       ctx.fillStyle = i === 0 ? GAS_CONFIG[g].color : COLORS.text;
-      ctx.font = i === 0 ? "bold 12px 'Orbitron', monospace" : "12px 'JetBrains Mono', monospace";
+      ctx.font = i === 0 ? "bold 12px 'Times New Roman', Times, serif" : "12px 'Times New Roman', Times, serif";
       ctx.textAlign = i === 0 ? "left" : "center";
       ctx.fillText(v, sx + 24 + colW * i + (i === 0 ? 0 : colW / 2), ry2);
     });
