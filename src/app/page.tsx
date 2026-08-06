@@ -48,7 +48,7 @@ export default function Home() {
     "AEROMETER MGA".split("").map((c, i) => ({ c, d: i * 0.12 }))
   );
   const [ecoOpen, setEcoOpen] = useState(false);
-  const [demoMode, setDemoMode] = useState(true);
+  const [demoMode, setDemoMode] = useState(false); // Default: REAL ESP32 mode (direct connect)
 
   const [ipAddress, setIpAddress] = useState("172.20.10.2");
   const [duration, setDuration] = useState(3600);
@@ -116,7 +116,7 @@ export default function Home() {
 
   const dataUrl = useCallback(() => {
     if (demoMode) return "/api/mock-data";
-    return `/api/esp32?ip=${encodeURIComponent(ipAddress.trim())}&path=/data`;
+    return `http://${ipAddress.trim()}/data`; // Direct fetch (ESP32 has CORS headers)
   }, [demoMode, ipAddress]);
 
   const ctlUrl = useCallback(
@@ -128,7 +128,7 @@ export default function Home() {
             .join("&")
         : "";
       if (demoMode) return `/api/mock-data?cmd=${cmd}${p ? "&" + p.slice(1) : ""}`;
-      return `/api/esp32?ip=${encodeURIComponent(ipAddress.trim())}&path=/${cmd}${p}`;
+      return `http://${ipAddress.trim()}/${cmd}${p}`; // Direct fetch (ESP32 has CORS headers)
     },
     [demoMode, ipAddress]
   );
@@ -139,12 +139,13 @@ export default function Home() {
         await fetch(ctlUrl(cmd, params), {
           method: "GET",
           signal: AbortSignal.timeout(3000),
+          mode: demoMode ? "same-origin" : "cors", // CORS mode for direct ESP32 fetch
         });
       } catch (e) {
         console.warn(`Control ${cmd} failed:`, e);
       }
     },
-    [ctlUrl]
+    [ctlUrl, demoMode]
   );
 
   // Chart init
@@ -352,10 +353,11 @@ export default function Home() {
       if (!active) return;
       try {
         const controller = new AbortController();
-        const to = setTimeout(() => controller.abort(), 8000);
+        const to = setTimeout(() => controller.abort(), 5000); // 5s timeout (faster reconnect)
         const res = await fetch(dataUrl(), {
           signal: controller.signal,
           cache: "no-store",
+          mode: demoMode ? "same-origin" : "cors", // CORS mode for direct ESP32 fetch
         });
         clearTimeout(to);
         if (!res.ok) throw new Error("HTTP " + res.status);
