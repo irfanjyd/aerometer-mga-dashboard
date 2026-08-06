@@ -61,11 +61,11 @@ export default function Home() {
 
   const [gasVisible, setGasVisible] = useState({
     nh3: true,
-    co2: true,
-    co: false,
-    alcohol: false,
+    co2: false, // NH3-only firmware — CO2 always 0
+    co: false, // disabled
+    alcohol: false, // disabled
     temp: true,
-    humi: false,
+    humi: true,
   });
 
   const [isMeasuring, setIsMeasuring] = useState(false);
@@ -185,7 +185,10 @@ export default function Home() {
           },
           y: {
             position: "left",
-            beginAtZero: false,
+            // ANTI-AUTO-SCALE: use suggestedMin/suggestedMax as hints
+            // These are updated dynamically in rebuildChartFromLog
+            suggestedMin: 0,
+            suggestedMax: 10,
             ticks: { color: "#888", font: { size: 9 } },
             grid: { color: "#1a1a3a" },
             title: {
@@ -193,42 +196,14 @@ export default function Home() {
               text: "NH₃ (ppm)",
               color: "#00e676",
             },
-            // ANTI-AUTO-SCALE: enforce minimum ±5 ppm range to prevent extreme zoom
-            // on micro-fluctuations (0.01 ppm changes won't look like giant spikes)
-            afterDataLimits: (axis: { min: number; max: number }) => {
-              const min = axis.min;
-              const max = axis.max;
-              const range = max - min;
-              if (range < 5) {
-                // Enforce minimum 5ppm visible range
-                const center = (min + max) / 2;
-                axis.min = Math.max(0, center - 2.5);
-                axis.max = center + 2.5;
-              }
-              // Add 10% padding top/bottom
-              const padding = (axis.max - axis.min) * 0.1;
-              axis.min = Math.max(0, axis.min - padding);
-              axis.max = axis.max + padding;
-            },
           },
           y2: {
             position: "right",
-            beginAtZero: false,
+            suggestedMin: 20,
+            suggestedMax: 40,
             ticks: { color: "#888", font: { size: 9 } },
             grid: { drawOnChartArea: false },
             title: { display: true, text: "Temp °C / RH %", color: "#888" },
-            // Anti-auto-scale for Temp/Humi: minimum 10 unit range
-            afterDataLimits: (axis: { min: number; max: number }) => {
-              const range = axis.max - axis.min;
-              if (range < 10) {
-                const center = (axis.min + axis.max) / 2;
-                axis.min = center - 5;
-                axis.max = center + 5;
-              }
-              const padding = (axis.max - axis.min) * 0.1;
-              axis.min = axis.min - padding;
-              axis.max = axis.max + padding;
-            },
           },
         },
         plugins: {
@@ -329,6 +304,37 @@ export default function Home() {
     processedSeries.forEach((s, i) => {
       chart.data.datasets[i].data = indices.map((idx) => s.processed[idx] ?? null);
     });
+
+    // ANTI-AUTO-SCALE (per megaprompt): enforce minimum ±5 ppm range on Y axis
+    // Prevents extreme zoom on micro-fluctuations (0.01 ppm changes won't look like giant spikes)
+    const nh3Values = processedSeries[0].processed.filter((v) => v != null && !isNaN(v));
+    if (nh3Values.length > 0) {
+      const dataMin = Math.min(...nh3Values);
+      const dataMax = Math.max(...nh3Values);
+      const dataRange = dataMax - dataMin;
+      const yScale = chart.options.scales?.y as
+        | { min?: number; max?: number; suggestedMin?: number; suggestedMax?: number }
+        | undefined;
+      if (yScale) {
+        if (dataRange < 5) {
+          // Enforce MINIMUM 5 ppm visible range centered on data
+          const center = (dataMin + dataMax) / 2;
+          // Use both min/max (hard limits) AND suggestedMin/suggestedMax
+          yScale.min = Math.max(0, center - 2.5);
+          yScale.max = center + 2.5;
+          yScale.suggestedMin = Math.max(0, center - 2.5);
+          yScale.suggestedMax = center + 2.5;
+        } else {
+          // Use data range with 15% padding
+          const padding = dataRange * 0.15;
+          yScale.min = Math.max(0, dataMin - padding);
+          yScale.max = dataMax + padding;
+          yScale.suggestedMin = Math.max(0, dataMin - padding);
+          yScale.suggestedMax = dataMax + padding;
+        }
+      }
+    }
+
     chart.update("none");
   }, [gasVisible, smoothing, smoothingAlpha]);
 

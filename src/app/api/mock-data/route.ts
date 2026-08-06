@@ -25,19 +25,19 @@ const TEMP_REF = 20.0; // Reference calibration temperature
 const TEMP_COEFF = 0.015; // 1.5% per °C compensation coefficient
 
 // NH3 calibration table (linear interpolation — descending in ratio)
-// Matches ESP32 v5 NH3_CAL_TABLE
+// Matches ESP32 v5 NH3_CAL_TABLE (baseline at ratio=1.0 is 1.5 ppm, NOT 0)
 const NH3_CAL_TABLE: [number, number][] = [
-  [2.0, 0.1], // very clean air
+  [2.0, 0.1], // very clean air (baseline floor)
   [1.5, 0.5], // clean room
   [1.2, 1.0], // typical indoor
-  [1.0, 2.0], // baseline (R0 calibration point)
+  [1.0, 1.5], // baseline (R0 calibration point) — NOT 0!
   [0.9, 3.0], // slight odor
-  [0.8, 5.0], // light odor (detection threshold)
-  [0.7, 8.0], // moderate odor
-  [0.6, 15.0], // cat litter odor
-  [0.5, 25.0], // strong odor
-  [0.4, 50.0], // intense
-  [0.3, 100.0], // max range
+  [0.8, 5.0], // light odor (odor threshold start)
+  [0.7, 10.0], // moderate odor
+  [0.6, 20.0], // strong odor (cat litter)
+  [0.5, 50.0], // very strong
+  [0.4, 100.0], // intense
+  [0.3, 300.0], // max range
 ];
 
 function interpolateNh3(ratio: number): number {
@@ -70,9 +70,9 @@ let measureState = {
 };
 
 // Simulated environment — realistic ambient values
-// Baseline: 0.1-1.0 ppm (per megaprompt spec)
+// Baseline: 1.5 ppm at ratio=1.0 (per ESP32 v5 spec — NOT 0 absolute)
 let envState = {
-  nh3Baseline: 0.8, // Clean room baseline (0.1-1.0 ppm range)
+  nh3Baseline: 1.5, // Clean room baseline (natural reading, not forced to 0)
   tempBase: 27.5,
   humiBase: 55.0,
 };

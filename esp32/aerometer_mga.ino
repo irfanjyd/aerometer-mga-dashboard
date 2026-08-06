@@ -1,25 +1,33 @@
 /*****************************************************************************
  *  ========================================================================
- *  |  AEROMETER MGA — NH3 DSP Firmware v5                                |
+ *  |  AEROMETER MGA — NH3 DSP Firmware v5.1                              |
  *  |  KIR SMAN 1 Plampang — ECOFLAR Research Project                    |
  *  |  Cat Litter Odor Absorption Study                                   |
  *  |  Single-gas (NH3-only) research-grade signal-processing pipeline    |
  *  ========================================================================
  *
  *  ╔════════════════════════════════════════════════════════════════════╗
- *  ║  WHAT'S NEW IN v5 (vs v4)                                          ║
+ *  ║  WHAT'S NEW IN v5.1 (vs v5.0)                                       ║
  *  ╠════════════════════════════════════════════════════════════════════╣
- *  ║  • NH3-only single-gas mode (CO2/CO/Alcohol = 0 in JSON)           ║
- *  ║  • 30-second warmup auto-calibrates R0 in clean ambient air        ║
- *  ║  • R0 stored in NVS (Preferences) — survives reboot                ║
- *  ║  • New /calibrate HTTP endpoint to re-run baseline                 ║
- *  ║  • 150x ADC oversampling per cycle (was 100)                       ║
- *  ║  • Triple-smoothing EMA pipeline (oversample + EMA-ADC + EMA-PPM)  ║
- *  ║  • Linear interpolation from NH3 cal table (NO power-law)          ║
- *  ║  • Dynamic temperature compensation in ONE function (no race)      ║
- *  ║  • 32-bit float throughout — 4 decimal places preserved            ║
- *  ║  • 500ms loop (2 Hz) matches dashboard polling                     ║
- *  ║  • OLED: NH3 large + Temp/Humi/WiFi/Timer (no CO2/CO/Alc)          ║
+ *  ║  • NH3 cal table updated per megaprompt spec:                       ║
+ *  ║      {1.0, 1.5} baseline — NOT 0, NOT 3.0 (natural clean-air)      ║
+ *  ║      {0.8, 5.0}, {0.7, 10.0}, {0.6, 20.0}, {0.5, 50.0}             ║
+ *  ║      {0.4, 100.0}, {0.3, 300.0} max range                          ║
+ *  ║  • CAL_CLEAN_AIR_RATIO = 1.0 (R0 = mean(Rs_warmup))                ║
+ *  ║      → clean-air ratio = 1.0 → reading = 1.5 ppm baseline          ║
+ *  ║  • Separate warmup (30 s) + calibration (60 s) boot phases          ║
+ *  ║      — total 90 s before normal operation begins                   ║
+ *  ║  • Median filter (5-sample window) + spike rejection added          ║
+ *  ║      to DSP pipeline (between temp comp and EMA-PPM)               ║
+ *  ║  • Rate-limit (max 0.05 ppm change per 500 ms tick) — super        ║
+ *  ║      smooth visualization, eliminates micro-jitter                 ║
+ *  ║  • Portable LEDC buzzer API (works on Arduino-ESP32 2.x AND 3.x)   ║
+ *  ║  • /calibrate HTTP endpoint triggers 60 s R0 recalibration         ║
+ *  ║      (skips warmup — sensor already hot)                           ║
+ *  ║  • Triple-Smoothing EMA pipeline (oversample + EMA-ADC + EMA-PPM)  ║
+ *  ║      captures micro-changes (2.10 → 2.15 → 2.22 → 2.28 ppm)        ║
+ *  ║  • 32-bit float throughout DSP — 4 decimal places preserved        ║
+ *  ║  • 500 ms loop (2 Hz) matches dashboard polling cadence            ║
  *  ╚════════════════════════════════════════════════════════════════════╝
  *
  *  Hardware Wiring (ESP32 DevKit V1 — 38 pin):
@@ -34,33 +42,53 @@
  *            GND -> GND
  *    Built-in LED -> GPIO 2 (WiFi status indicator)
  *
- *  DSP Pipeline (per 500ms cycle, all in ONE function for atomicity):
+ *  DSP Pipeline (per 500 ms cycle, ALL stages in ONE function for atomicity):
  *  -----------------------------------------------------------------
- *    [1] OVERSAMPLING       — 150 ADC reads, averaged (12-bit float)
- *    [2] EMA STAGE 1 (ADC)  — emaAdc = 0.15*adc + 0.85*emaAdc
- *    [3] PHYSICS             — vout, Rs, ratio = Rs/R0 (all 32-bit float)
- *    [4] LINEAR INTERP       — interpolateNh3(ratio) from CAL_TABLE
- *    [5] TEMP COMPENSATION   — PPM * (1 + 0.015*(T-20))   ← same function!
- *    [6] EMA STAGE 2 (PPM)  — emaPpm = 0.05*ppm + 0.95*emaPpm
+ *    [1] OVERSAMPLING        — 150 ADC reads, averaged (12-bit float)
+ *    [2] EMA STAGE 1 (ADC)   — emaAdc = 0.15*adc + 0.85*emaAdc
+ *    [3] PHYSICS              — vout, Rs, ratio = Rs/R0 (all 32-bit float)
+ *    [4] LINEAR INTERP        — interpolateNh3(ratio) from CAL_TABLE
+ *    [5] TEMP COMPENSATION    — PPM * (1 + 0.015*(T-20))   ← same function!
+ *    [M] MEDIAN + SPIKE REJ   — 5-sample median, reject > 2 ppm deviations
+ *    [6] EMA STAGE 2 (PPM)   — emaPpm = 0.05*ppm + 0.95*emaPpm
+ *    [7] RATE LIMIT           — |Δfinal| clamped to 0.05 ppm per tick
  *
- *  The triple smoothing (oversample + EMA-ADC + EMA-PPM) yields very
+ *  The "triple smoothing" (oversample + EMA-ADC + EMA-PPM) yields very
  *  gradual changes (e.g. 2.10 → 2.15 → 2.22 → 2.28 ppm) — NO sawtooth.
+ *  The median filter + spike rejection rejects transient electrical spikes.
+ *  The rate-limit (stage 7) enforces super-smooth visual transitions.
+ *
+ *  Boot Sequence (90 s total before normal operation):
+ *  -----------------------------------------------------------------
+ *    [Phase 1] WARMUP     (30 s) — MQ-135 heater stabilization
+ *                                  OLED shows "WARMUP" progress bar.
+ *                                  No Rs samples collected (sensor unstable).
+ *    [Phase 2] CALIBRATE  (60 s) — R0 baseline calibration
+ *                                  OLED shows "CALIBRATE" progress bar.
+ *                                  Sample Rs every 500 ms, accumulate.
+ *                                  At end: R0 = mean(Rs_samples)
+ *                                  R0 persisted in NVS — survives reboots.
+ *    [Phase 3] NORMAL     (continuous) — standard DSP operation
+ *
+ *  /calibrate HTTP endpoint triggers Phase 2 only (skips Phase 1, since
+ *  the sensor is already hot). Useful for re-baselining after sensor drift.
  *
  *  Baseline Calibration Logic:
  *  -----------------------------------------------------------------
- *    During 30s warmup we sample Rs continuously and accumulate.
- *    At the end, R0 = mean(Rs_warmup) / 1.5
- *    The factor 1.5 represents the assumed Rs/R0 ratio in clean ambient
- *    air (per the NH3 cal table → 0.5 ppm = mid of 0.1-1.0 ppm range).
- *    This guarantees the device reads 0.1-1.0 ppm in clean air — NOT 0.
- *    R0 is persisted in NVS so it survives reboots.
+ *    During the 60 s calibration phase we sample Rs continuously and
+ *    accumulate. At the end:
+ *        R0 = mean(Rs_samples) / CAL_CLEAN_AIR_RATIO
+ *    With CAL_CLEAN_AIR_RATIO = 1.0, this makes R0 = mean(Rs) → the
+ *    clean-air Rs/R0 ratio = 1.0 → maps to 1.5 ppm in the cal table.
+ *    This is the "natural clean-air reading" — NOT 0 (which would
+ *    break the log ratio calculation and cause spikes when gas drops).
  *
  *  HTTP API Endpoints:
  *    GET /data                 -> full JSON snapshot (see buildJson())
  *    GET /start?duration=N     -> start measurement (seconds)
  *    GET /stop                  -> stop active measurement
  *    GET /reset                 -> clear baseline (re-arm at next start)
- *    GET /calibrate             -> re-run 30s R0 baseline calibration
+ *    GET /calibrate             -> re-run 60 s R0 baseline calibration
  *    GET /buzzer?mode=N         -> play buzzer sound N (0..15)
  *    GET /oled?mode=N           -> switch OLED animation to N (0..10)
  *
@@ -110,36 +138,47 @@
 #define MDNS_HOSTNAME     "aerometer"
 
 // ---- WiFi Stability Settings (dari v4, dipertahankan) ----
-#define WIFI_CONNECT_TIMEOUT_MS  60000   // 60s connect timeout
-#define WIFI_RECONNECT_RETRY_MS  3000    // 3s reconnect retry
+#define WIFI_CONNECT_TIMEOUT_MS  60000   // 60 s connect timeout
+#define WIFI_RECONNECT_RETRY_MS  3000    // 3 s reconnect retry (info only — setAutoReconnect handles actual retry)
 #define WIFI_FALLBACK_AP_SSID    "Aerometer-MGA"
-#define WIFI_CHECK_INTERVAL_MS   5000
+#define WIFI_CHECK_INTERVAL_MS   5000    // Refresh WiFi stats every 5 s
 
 // =====================================================================
-//  MQ-135 SENSOR PHYSICS CONSTANTS  (sesuai megaprompt v5)
+//  MQ-135 SENSOR PHYSICS CONSTANTS  (sesuai megaprompt v5 spec)
 // =====================================================================
 #define MQ135_RL              10.0    // Load resistor (kΩ) — voltage divider bottom
 #define MQ135_R0_DEFAULT      26.68   // Default clean-air Rs (kΩ) — calibrated at runtime
-#define MQ135_VCC_SENSOR      5.0     // MQ-135 supply voltage (5V heater)
+#define MQ135_VCC_SENSOR      5.0     // MQ-135 supply voltage (5 V heater)
 #define MQ135_VREF_ADC        3.3     // ESP32 ADC reference voltage
 #define MQ135_ADC_MAX         4095.0  // 12-bit ADC full-scale count
-#define MQ135_WARMUP_MS       30000   // 30-second warmup / R0 calibration period
-#define MQ135_SAMPLE_COUNT    150     // 150x oversampling per cycle (v5: was 100)
+#define MQ135_SAMPLE_COUNT    150     // 150x oversampling per cycle (v5.1: was 100 in v4)
 #define MQ135_SAMPLE_DELAY_US 200     // Microseconds between ADC samples
 #define MQ135_EMA_ADC_ALPHA   0.15    // Stage-1 EMA on ADC value (α=0.15)
 #define MQ135_EMA_PPM_ALPHA   0.05    // Stage-2 EMA on PPM value (α=0.05)
-#define MQ135_LOOP_MS         500     // Sample rate: 500ms (2 Hz)
+#define MQ135_LOOP_MS         500     // Sample rate: 500 ms (2 Hz)
+
+// =====================================================================
+//  WARMUP + CALIBRATION PHASE TIMINGS  (NEW in v5.1)
+//  Phase 1 (WARMUP)     : MQ-135 heater stabilization (no Rs sampling)
+//  Phase 2 (CALIBRATION): R0 baseline calibration (60 s of Rs sampling)
+//  HTTP /calibrate      : skips Phase 1, runs Phase 2 only (sensor already hot)
+// =====================================================================
+#define MQ135_WARMUP_MS         30000UL   // 30 s warmup
+#define MQ135_CALIBRATION_MS    60000UL   // 60 s calibration
 
 // =====================================================================
 //  BASELINE CALIBRATION CONSTANTS
 // =====================================================================
-//  During 30s warmup we sample Rs continuously. At the end we set
-//  R0 = mean(Rs_warmup) / CAL_CLEAN_AIR_RATIO
+//  During the 60 s calibration phase we sample Rs continuously. At the end:
+//      R0 = mean(Rs_samples) / CAL_CLEAN_AIR_RATIO
 //
-//  The factor 1.5 represents the assumed Rs/R0 in clean ambient air
-//  (per NH3 cal table → 0.5 ppm = midpoint of 0.1-1.0 ppm requirement).
-//  This guarantees baseline reads 0.1-1.0 ppm in clean air, NOT 0.
-#define CAL_CLEAN_AIR_RATIO   1.5
+//  With CAL_CLEAN_AIR_RATIO = 1.0, R0 = mean(Rs) → in clean air the
+//  Rs/R0 ratio = 1.0 → maps to 1.5 ppm in the cal table (per spec:
+//  "baseline at ratio=1.0 is 1.5 ppm — NOT 0, NOT 3.0 — natural clean-
+//  air reading"). This is the FIX for the baseline-drift flaw: clean
+//  room air is NEVER 0 ppm — forcing it to 0 breaks the Rs/R0 log
+//  calculation, causing random spikes when gas drops.
+#define CAL_CLEAN_AIR_RATIO   1.0
 
 // =====================================================================
 //  DYNAMIC TEMPERATURE COMPENSATION (DHT11)
@@ -147,28 +186,58 @@
 //  PPM_Kompensasi = PPM_Raw * (1.0 + 0.015 * (Suhu_Sekarang - 20.0))
 //  • Suhu_Sekarang = current temperature from DHT11 (°C)
 //  • 20.0          = reference calibration temperature (°C)
-//  • 0.015         = compensation coefficient per °C (1.5% per °C)
+//  • 0.015         = compensation coefficient per °C (1.5 % per °C)
+//
+//  CRITICAL: This MUST be in the SAME function as the gas calculation
+//  (no race condition that causes values to drop). Both NH3 and
+//  temperature are sampled in an atomic snapshot within
+//  sampleAndComputeNh3().
 #define TEMP_REF_C            20.0
 #define TEMP_COEFF            0.015
+
+// =====================================================================
+//  MEDIAN FILTER + SPIKE REJECTION  (kept from v4, NEW position in v5.1)
+//  Applied BETWEEN temperature compensation (stage 5) and EMA Stage 2
+//  (stage 6). Uses a 5-sample circular buffer of NH3_Compensated values.
+//  Computes the median (insertion sort). If new value differs from
+//  median by more than SPIKE_THRESHOLD_PPM or 50 % of |median|, the
+//  new value is rejected and the median is used instead.
+// =====================================================================
+#define MEDIAN_WINDOW             5
+#define SPIKE_THRESHOLD_PPM       2.0     // absolute threshold (ppm)
+#define SPIKE_THRESHOLD_REL       0.5     // relative threshold (50 % of |median|)
+
+// =====================================================================
+//  RATE LIMIT (Stage 7 — super smooth)
+//  Max |Δfinal| per 500 ms tick. This guarantees the displayed NH3
+//  value changes by at most 0.05 ppm per reading → 0.1 ppm/sec,
+//  giving gradual creep up/down (no sawtooth, no micro-jitter).
+// =====================================================================
+#define RATE_LIMIT_PPM_PER_TICK   0.05
 
 // =====================================================================
 //  NH3 CALIBRATION TABLE (Linear Interpolation — NOT power-law!)
 //  Power-law amplifies noise exponentially; linear interp is stable.
 //  Table is sorted DESCENDING by ratio (high Rs/R0 = clean → low ppm).
+//
+//  NOTE (per megaprompt v5 spec): baseline at ratio=1.0 is 1.5 ppm
+//  (NOT 0, NOT 3.0) — this is the natural clean-air reading.
+//  Clean room air target: 0.1-1.0 ppm range; at the calibration
+//  point (ratio=1.0) the reading is 1.5 ppm.
 // =====================================================================
 struct CalPoint { float ratio; float ppm; };
 static const CalPoint NH3_CAL_TABLE[] = {
-  { 2.0,   0.1   },   // very clean air
+  { 2.0,   0.1   },   // very clean air (baseline floor)
   { 1.5,   0.5   },   // clean room
   { 1.2,   1.0   },   // typical indoor
-  { 1.0,   2.0   },   // baseline (R0 calibration point)
+  { 1.0,   1.5   },   // baseline (R0 calibration point) — NOT 0!
   { 0.9,   3.0   },   // slight odor
-  { 0.8,   5.0   },   // light odor (detection threshold)
-  { 0.7,   8.0   },   // moderate odor
-  { 0.6,   15.0  },   // cat litter odor
-  { 0.5,   25.0  },   // strong odor
-  { 0.4,   50.0  },   // intense
-  { 0.3,   100.0 },   // max range
+  { 0.8,   5.0   },   // light odor (odor threshold start)
+  { 0.7,   10.0  },   // moderate odor
+  { 0.6,   20.0  },   // strong odor (cat litter)
+  { 0.5,   50.0  },   // very strong
+  { 0.4,   100.0 },   // intense
+  { 0.3,   300.0 },   // max range
 };
 #define NH3_CAL_TABLE_SIZE  (sizeof(NH3_CAL_TABLE) / sizeof(CalPoint))
 
@@ -212,7 +281,7 @@ const uint16_t DURATION_OPTIONS[DURATION_OPTIONS_COUNT] = { 60, 300, 600, 1800, 
 // ---- Misc ----
 #define HTTP_PORT         80
 #define NVS_NAMESPACE     "aerometer"  // Preferences namespace
-#define NVS_KEY_R0        "r0_v5"      // key for calibrated R0
+#define NVS_KEY_R0        "r0_v51"     // key for calibrated R0 (v5.1)
 
 // =====================================================================
 //  SECTION 2 : INCLUDES
@@ -228,7 +297,27 @@ const uint16_t DURATION_OPTIONS[DURATION_OPTIONS_COUNT] = { 60, 300, 600, 1800, 
 #include <math.h>
 
 // =====================================================================
-//  SECTION 3 : GLOBAL OBJECTS & STATE
+//  SECTION 3 : PORTABLE LEDC BUZZER MACROS
+//  Arduino-ESP32 core 2.x uses channel-based LEDC API; 3.x uses pin-based.
+//  These macros abstract the difference so the same code compiles on both.
+// =====================================================================
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  // Core 3.x: pin-based API
+  #define BUZ_ATTACH()         ledcAttach(PIN_BUZZER, BUZZER_BASE_FREQ, BUZZER_RESOLUTION)
+  #define BUZ_WRITE_TONE(freq) ledcWriteTone(PIN_BUZZER, (freq))
+  #define BUZ_WRITE(duty)      ledcWrite(PIN_BUZZER, (duty))
+#else
+  // Core 2.x: channel-based API
+  #define BUZ_ATTACH()         do { \
+                                  ledcSetup(BUZZER_LEDC_CHAN, BUZZER_BASE_FREQ, BUZZER_RESOLUTION); \
+                                  ledcAttachPin(PIN_BUZZER, BUZZER_LEDC_CHAN); \
+                                } while (0)
+  #define BUZ_WRITE_TONE(freq) ledcWriteTone(BUZZER_LEDC_CHAN, (freq))
+  #define BUZ_WRITE(duty)      ledcWrite(BUZZER_LEDC_CHAN, (duty))
+#endif
+
+// =====================================================================
+//  SECTION 4 : GLOBAL OBJECTS & STATE
 // =====================================================================
 
 // ---- OLED (SH1106 128x64, hardware I2C via U8g2) ----
@@ -245,10 +334,12 @@ Preferences g_prefs;
 
 // =====================================================================
 //  DSP STATE — semua bilangan float 32-bit (NO integer rounding!)
+//  All intermediate DSP values stored as float to preserve precision.
+//  Rounding happens ONLY at JSON output (4 decimal places for readability).
 // =====================================================================
 float    g_r0_calibrated     = MQ135_R0_DEFAULT;   // Loaded from NVS at boot
-float    g_emaAdc            = 0.0f;               // Stage-1 EMA on ADC value
-float    g_emaPpm            = 0.0f;               // Stage-2 EMA on PPM value
+float    g_emaAdc            = 0.0f;               // Stage-2 EMA on ADC value
+float    g_emaPpm            = 0.0f;               // Stage-6 EMA on PPM value
 bool     g_emaInit           = false;              // EMA initialization flag
 
 // Latest sensor values (untuk JSON output — semua float)
@@ -257,32 +348,44 @@ float    g_vout              = 0.0f;               // Voltage at ADC pin (V)
 float    g_rs                = 0.0f;               // Sensor resistance (kΩ)
 float    g_ratio             = 1.0f;               // Rs/R0 (dimensionless)
 float    g_nh3_raw           = 0.0f;               // After linear interp (pre-temp-comp)
-float    g_nh3_compensated   = 0.0f;               // After temp comp (pre-EMA-stage2)
-float    g_nh3_final         = 0.0f;               // Final reported NH3 (post-EMA-stage2)
+float    g_nh3_compensated   = 0.0f;               // After temp comp (pre-median)
+float    g_nh3_median        = 0.0f;               // After median filter (pre-EMA-PPM)
+float    g_nh3_ema           = 0.0f;               // After EMA Stage 2 (pre-rate-limit)
+float    g_nh3_final         = 0.0f;               // Final reported NH3 (post-rate-limit)
 
 // Previous-tick values (untuk delta computation)
 float    g_prev_nh3          = 0.0f;
 float    g_prev_ratio        = 1.0f;
 bool     g_havePrev          = false;
 
-// DHT11 state
+// =====================================================================
+//  MEDIAN FILTER STATE (5-sample circular buffer of NH3_Compensated)
+//  Used by applyMedianAndSpikeRejection() between stage 5 and stage 6.
+// =====================================================================
+float    g_medianBuf[MEDIAN_WINDOW];
+uint8_t  g_medianIdx         = 0;
+uint32_t g_medianCount       = 0;     // samples accumulated (capped at MEDIAN_WINDOW)
+
+// =====================================================================
+//  DHT11 STATE
+// =====================================================================
 float    g_dhtTempC          = 25.0f;              // Cached temperature (°C)
 float    g_dhtHumi           = 50.0f;              // Cached humidity (%)
 bool     g_dhtOk             = false;
 uint32_t g_lastDhtRead       = 0;
 
 // =====================================================================
-//  CALIBRATION / WARMUP STATE
+//  SYSTEM PHASE STATE (NEW in v5.1)
+//  0 = NORMAL_OPERATION
+//  1 = BOOT_WARMUP       (30 s — MQ-135 heater stabilization)
+//  2 = BOOT_CALIBRATION  (60 s — R0 baseline calibration, follows warmup)
+//  3 = HTTP_RECALIBRATE  (60 s — /calibrate triggered; skips warmup)
 // =====================================================================
-bool     g_warmupDone        = false;              // True after first boot warmup
-uint32_t g_warmupStartMs     = 0;
+uint8_t  g_systemPhase       = 0;
+uint32_t g_phaseStartMs      = 0;
+uint32_t g_phaseDurationMs   = 0;
 
-// Calibration mode (used for both boot warmup AND /calibrate HTTP endpoint)
-//   0 = inactive
-//   1 = boot warmup (running)
-//   2 = HTTP-triggered re-calibration (running)
-uint8_t  g_calibrationMode   = 0;
-uint32_t g_calibrationStart  = 0;
+// Calibration accumulator (Rs samples collected during calibration phase)
 float    g_calibRsSum        = 0.0f;
 uint32_t g_calibRsCount      = 0;
 
@@ -299,8 +402,8 @@ float    g_baselineRatio     = 1.0f;
 bool     g_measureActive     = false;
 uint32_t g_measureStartMs    = 0;
 uint16_t g_measureDuration   = DEFAULT_DURATION;
-uint8_t  g_durationIdx       = 4;                  // default index → 3600s
-// Milestone beep flags (25/50/75% of duration)
+uint8_t  g_durationIdx       = 4;                  // default index → 3600 s
+// Milestone beep flags (25/50/75 % of duration)
 bool     g_beep25            = false;
 bool     g_beep50            = false;
 bool     g_beep75            = false;
@@ -340,9 +443,11 @@ uint32_t g_autoCycleLastSwap = 0;
 
 // Serial output cadence
 uint32_t g_lastPrint         = 0;
+// DSP cycle cadence
+uint32_t g_lastDspTick       = 0;
 
 // =====================================================================
-//  SECTION 4 : FORWARD DECLARATIONS
+//  SECTION 5 : FORWARD DECLARATIONS
 // =====================================================================
 void     setupWiFi();
 void     setupHttpRoutes();
@@ -353,8 +458,12 @@ void     saveR0ToNvs(float r0);
 // DSP pipeline
 float    readMq135AdcOversampled();                // 150x oversampling
 float    interpolateNh3(float ratio);              // Linear interpolation
-void     sampleAndComputeNh3();                    // THE main DSP function
-void     runCalibrationStep();                     // Called per tick during calib
+float    median5(float *buf);                      // 5-sample median (insertion sort)
+float    applyMedianAndSpikeRejection(float ppm);  // Median + spike rejection
+float    applyRateLimit(float current, float target); // Max 0.05 ppm/tick
+void     sampleAndComputeNh3();                    // THE main DSP function (7 stages)
+void     startSystemPhase(uint8_t phase);          // Begin warmup/calibration/recalib
+void     runSystemPhaseStep();                     // Called per tick during phase
 void     finalizeCalibration();                    // Compute R0 + save to NVS
 
 // DHT11
@@ -379,7 +488,7 @@ void     noteGap(uint32_t gapMs = 30);
 void     playBuzzerMode(uint8_t mode);
 
 // OLED subsystem
-void     drawWarmupProgress(uint32_t elapsedMs, uint32_t totalMs, const char *label);
+void     drawPhaseProgress(uint32_t elapsedMs, uint32_t totalMs, const char *label);
 void     drawBrandingFooter();
 void     drawOled();
 void     oledDrawData();
@@ -405,26 +514,28 @@ String   f4(float v);                              // 4 decimal places
 String   f3(float v);                              // 3 decimal places
 String   f2(float v);                              // 2 decimal places
 String   formatTimeMMSS(uint32_t seconds);
+void     resetDspPipeline();                       // Reset EMA + median + rate-limit state
 
 // =====================================================================
-//  SECTION 5 : BUZZER / SOUND PRIMITIVES
+//  SECTION 6 : BUZZER / SOUND PRIMITIVES
 //    Low-level PWM helper functions to drive the passive buzzer.
+//    Uses portable LEDC macros (Section 3) for 2.x / 3.x compatibility.
 // =====================================================================
 
 // Set a continuous tone on the buzzer at given frequency/duty.
 void setBuzzerTone(uint32_t freq, uint8_t duty) {
   if (freq == 0) {
-    ledcWriteTone(BUZZER_LEDC_CHAN, 0);
+    BUZ_WRITE_TONE(0);
     return;
   }
-  // ledcWriteTone uses the channel we attach in setup()
-  ledcWriteTone(BUZZER_LEDC_CHAN, freq);
-  // Duty is set implicitly via ledcWriteTone to 50%; we can adjust afterwards
-  ledcWrite(BUZZER_LEDC_CHAN, duty);
+  // ledcWriteTone sets the frequency AND sets duty to 50 % automatically.
+  // We then override duty via ledcWrite for amplitude control.
+  BUZ_WRITE_TONE(freq);
+  BUZ_WRITE(duty);
 }
 
 void buzzerOff() {
-  ledcWriteTone(BUZZER_LEDC_CHAN, 0);
+  BUZ_WRITE_TONE(0);
 }
 
 // Convenience: play a single note for a duration (blocking).
@@ -441,10 +552,27 @@ void noteGap(uint32_t gapMs) {
 }
 
 // =====================================================================
-//  SECTION 6 : BUZZER SOUND MODES (0..15)
+//  SECTION 7 : BUZZER SOUND MODES (0..15)
 //    Each mode is a self-contained function. Many block (use delay)
 //    because they are short effects. The HTTP handler runs in a
 //    separate task context so a brief block is acceptable.
+//
+//    Mode 0  : Silence / Stop
+//    Mode 1  : Single short beep (acknowledgement)
+//    Mode 2  : Double beep (success)
+//    Mode 3  : Triple beep (attention)
+//    Mode 4  : Long beep (warning)
+//    Mode 5  : Ascending arpeggio (C-E-G-C)
+//    Mode 6  : Descending arpeggio (C-G-E-C)
+//    Mode 7  : Siren (alternating high/low, 3 cycles)
+//    Mode 8  : Birthday melody (Happy Birthday opening)
+//    Mode 9  : Imperial March (Darth Vader theme, opening motif)
+//    Mode 10 : Error / buzzer harsh (3 short low tones)
+//    Mode 11 : Drone Startup (exponential 200 Hz → 1200 Hz sweep, 2 s)
+//    Mode 12 : Drone Hover (200 Hz carrier + 4 Hz amplitude modulation, 3 s)
+//    Mode 13 : Sci-Fi Laser (linear 2400 Hz → 200 Hz descending sweep, 500 ms)
+//    Mode 14 : R2-D2 Style (8 random beeps 600-2600 Hz)
+//    Mode 15 : Connection Success (C5-E5-G5-C6 major arpeggio)
 // =====================================================================
 
 // Mode 0 — Silence / Stop
@@ -535,7 +663,7 @@ void buzzer_mode10_error() {
   }
 }
 
-// Mode 11 — Drone Startup (exponential 200Hz → 1200Hz sweep, 2 seconds)
+// Mode 11 — Drone Startup (exponential 200 Hz → 1200 Hz sweep, 2 seconds)
 void buzzer_mode11_droneStartup() {
   uint32_t steps = 80;
   for (uint32_t i = 0; i < steps; i++) {
@@ -548,14 +676,14 @@ void buzzer_mode11_droneStartup() {
   buzzerOff();
 }
 
-// Mode 12 — Drone Hover (200Hz carrier + 4Hz amplitude modulation, 3 seconds)
+// Mode 12 — Drone Hover (200 Hz carrier + 4 Hz amplitude modulation, 3 seconds)
 void buzzer_mode12_droneHover() {
   uint32_t durationMs = 3000;
   uint32_t stepMs     = 20;
   uint32_t steps      = durationMs / stepMs;
   for (uint32_t i = 0; i < steps; i++) {
     float t = (float)i / (float)steps;
-    // 4Hz AM: amplitude oscillates 4 times per second
+    // 4 Hz AM: amplitude oscillates 4 times per second
     float am = 0.5f + 0.5f * sinf(2.0f * M_PI * 4.0f * t);
     uint8_t duty = (uint8_t)(40 + am * 180);
     setBuzzerTone(200, duty);
@@ -564,7 +692,7 @@ void buzzer_mode12_droneHover() {
   buzzerOff();
 }
 
-// Mode 13 — Sci-Fi Laser (linear 2400Hz → 200Hz descending sweep, 500ms)
+// Mode 13 — Sci-Fi Laser (linear 2400 Hz → 200 Hz descending sweep, 500 ms)
 void buzzer_mode13_laser() {
   uint32_t steps = 50;
   for (uint32_t i = 0; i < steps; i++) {
@@ -576,7 +704,7 @@ void buzzer_mode13_laser() {
   buzzerOff();
 }
 
-// Mode 14 — R2-D2 Style (8 random beeps 600-2600Hz)
+// Mode 14 — R2-D2 Style (8 random beeps 600-2600 Hz)
 void buzzer_mode14_r2d2() {
   randomSeed(micros());
   for (int i = 0; i < 8; i++) {
@@ -588,7 +716,7 @@ void buzzer_mode14_r2d2() {
   }
 }
 
-// Mode 15 — Connection Success (C5-E5-G5 major arpeggio)
+// Mode 15 — Connection Success (C5-E5-G5-C6 major arpeggio)
 void buzzer_mode15_connection() {
   uint32_t notes[] = { 523, 659, 784, 1047 };   // C5 E5 G5 C6
   for (int i = 0; i < 4; i++) {
@@ -621,33 +749,35 @@ void playBuzzerMode(uint8_t mode) {
 }
 
 // =====================================================================
-//  SECTION 7 : OLED HELPERS
+//  SECTION 8 : OLED HELPERS
 // =====================================================================
 
-// 30-second warmup / calibration progress bar with NH3-specific label.
-// label is displayed at the top (e.g. "WARMUP" or "CALIBRATE").
-void drawWarmupProgress(uint32_t elapsedMs, uint32_t totalMs, const char *label) {
+// Progress bar for warmup / calibration / recalibration phases.
+// label is displayed at the top (e.g. "WARMUP", "CALIBRATE", "RECALIBRATE").
+void drawPhaseProgress(uint32_t elapsedMs, uint32_t totalMs, const char *label) {
   g_oled.clearBuffer();
   g_oled.setFont(u8g2_font_6x12_tr);
-  g_oled.drawStr(4, 12, "AEROMETER MGA  v5");
+  g_oled.drawStr(4, 12, "AEROMETER MGA  v5.1");
   g_oled.drawStr(4, 28, label);
 
-  // Progress bar
+  // Progress bar (4-pixel margin around box)
   uint8_t barX = 4, barY = 38, barW = 120, barH = 12;
   g_oled.drawFrame(barX, barY, barW, barH);
   float pct = (float)elapsedMs / (float)totalMs;
   if (pct > 1.0f) pct = 1.0f;
+  if (pct < 0.0f) pct = 0.0f;
   g_oled.drawBox(barX + 1, barY + 1, (uint8_t)((barW - 2) * pct), barH - 2);
 
-  // Percentage text
+  // Percentage text (right of bar)
   char buf[24];
   snprintf(buf, sizeof(buf), "%d%%", (int)(pct * 100));
   g_oled.setFont(u8g2_font_6x12_tr);
-  g_oled.drawStr(barX + barW + 2, barY + barH - 1, buf);
-
-  // Status line
-  uint32_t remaining = (totalMs > elapsedMs) ? (totalMs - elapsedMs) / 1000 : 0;
-  snprintf(buf, sizeof(buf), "NH3 R0 calib: %lus", (unsigned long)remaining);
+  // (text drawn to right of bar — but bar is full-width, so we draw below)
+  // Draw percentage below the bar
+  snprintf(buf, sizeof(buf), "%d%%  %lus / %lus",
+           (int)(pct * 100),
+           (unsigned long)(elapsedMs / 1000),
+           (unsigned long)(totalMs / 1000));
   g_oled.drawStr(4, 62, buf);
 
   g_oled.sendBuffer();
@@ -656,18 +786,18 @@ void drawWarmupProgress(uint32_t elapsedMs, uint32_t totalMs, const char *label)
 // Footer branding shown on most OLED screens.
 void drawBrandingFooter() {
   g_oled.setFont(u8g2_font_4x6_tr);
-  g_oled.drawStr(0, OLED_HEIGHT - 1, "AEROMETER MGA v5 - NH3 DSP - ECOFLAR");
+  g_oled.drawStr(0, OLED_HEIGHT - 1, "AEROMETER MGA v5.1 - NH3 DSP - ECOFLAR");
 }
 
 // =====================================================================
-//  SECTION 8 : OLED ANIMATION MODES (0..9 + 10=auto-cycle)
+//  SECTION 9 : OLED ANIMATION MODES (0..9 + 10=auto-cycle)
 //    Mode 0 shows live NH3 data (NH3-only single-gas display).
 //    All modes are NH3-only — NO CO2/CO/Alcohol shown on OLED.
 // =====================================================================
 
 // ---- Mode 0 : Data screen (NH3 large + Temp/Humi/WiFi/Timer) ----
 //    Layout (128x64):
-//      Row 1: "NH3" label + large value (right-aligned)
+//      Row 1: "NH3 ppm:" label + large value (right-aligned)
 //      Row 2: Temperature + Humidity
 //      Row 3: WiFi status + RSSI
 //      Row 4: Measurement timer
@@ -979,7 +1109,7 @@ void oledDrawClock() {
 void oledDrawFace() {
   g_oled.clearBuffer();
 
-  // Blink every ~3 seconds for 150ms
+  // Blink every ~3 seconds for 150 ms
   bool blinking = ((g_animFrame % 60) < 3);
 
   // Eye positions (centers)
@@ -1072,9 +1202,87 @@ void drawOled() {
 }
 
 // =====================================================================
-//  SECTION 9 : SENSOR DSP PIPELINE  (NH3-Only, Triple-Smoothing)
+//  SECTION 10 : MEDIAN FILTER + SPIKE REJECTION
+//  Applied BETWEEN temperature compensation (stage 5) and EMA Stage 2
+//  (stage 6). Maintains a 5-sample circular buffer of NH3_Compensated
+//  values and returns the median (insertion sort). If the newest value
+//  differs from the median by more than SPIKE_THRESHOLD_PPM OR
+//  SPIKE_THRESHOLD_REL * |median|, the new value is treated as a spike
+//  and the median is returned instead.
 //
-//  Pipeline overview (runs every 500ms, ALL stages in sampleAndComputeNh3):
+//  This rejects transient electrical spikes (e.g. from power supply
+//  noise or EMI) without affecting legitimate gradual changes.
+// =====================================================================
+
+// Compute median of 5 floats using insertion sort.
+// (Caller must ensure buf has at least MEDIAN_WINDOW valid entries.)
+float median5(float *buf) {
+  float t[MEDIAN_WINDOW];
+  for (int i = 0; i < MEDIAN_WINDOW; i++) t[i] = buf[i];
+
+  // Insertion sort — efficient for small N (=5)
+  for (int i = 1; i < MEDIAN_WINDOW; i++) {
+    float key = t[i];
+    int j = i - 1;
+    while (j >= 0 && t[j] > key) {
+      t[j + 1] = t[j];
+      j--;
+    }
+    t[j + 1] = key;
+  }
+  return t[MEDIAN_WINDOW / 2];   // middle element (index 2 for N=5)
+}
+
+// Apply median filter + spike rejection to a new NH3_Compensated value.
+// Returns: filtered PPM value to be passed to EMA Stage 2.
+float applyMedianAndSpikeRejection(float ppm) {
+  // Add new value to circular buffer
+  g_medianBuf[g_medianIdx] = ppm;
+  g_medianIdx = (g_medianIdx + 1) % MEDIAN_WINDOW;
+  if (g_medianCount < MEDIAN_WINDOW) g_medianCount++;
+
+  // If buffer not yet full, accept the value as-is (no history to compare)
+  if (g_medianCount < MEDIAN_WINDOW) {
+    return ppm;
+  }
+
+  // Compute median of the 5 most recent samples
+  float med = median5(g_medianBuf);
+
+  // Spike rejection: if new value is far from median, replace with median
+  // Threshold = max(SPIKE_THRESHOLD_PPM, SPIKE_THRESHOLD_REL * |median|)
+  // This handles both small ppm values (where 2 ppm absolute is the limit)
+  // and large ppm values (where 50 % relative is the limit).
+  float absMed   = fabsf(med);
+  float threshold = (SPIKE_THRESHOLD_REL * absMed > SPIKE_THRESHOLD_PPM)
+                    ? (SPIKE_THRESHOLD_REL * absMed)
+                    : SPIKE_THRESHOLD_PPM;
+  if (fabsf(ppm - med) > threshold) {
+    // Spike detected — return median instead
+    return med;
+  }
+  return ppm;
+}
+
+// =====================================================================
+//  SECTION 11 : RATE LIMIT (Stage 7 — Super Smooth)
+//  Limits the maximum change in the final NH3 value to RATE_LIMIT_PPM_PER_TICK
+//  (0.05 ppm per 500 ms tick = 0.1 ppm/sec). This guarantees the displayed
+//  value creeps up/down gradually, with NO micro-jitter or sawtooth.
+//
+//  Implementation: signed clamping of (target - current) to ±maxDelta.
+// =====================================================================
+float applyRateLimit(float current, float target) {
+  float delta = target - current;
+  if (delta >  RATE_LIMIT_PPM_PER_TICK) return current + RATE_LIMIT_PPM_PER_TICK;
+  if (delta < -RATE_LIMIT_PPM_PER_TICK) return current - RATE_LIMIT_PPM_PER_TICK;
+  return target;
+}
+
+// =====================================================================
+//  SECTION 12 : SENSOR DSP PIPELINE  (NH3-Only, Triple-Smoothing + Median + Rate-Limit)
+//
+//  Pipeline overview (runs every 500 ms, ALL stages in sampleAndComputeNh3):
 //
 //    [1] OVERSAMPLING
 //        Sample MQ-135 ADC 150 times, average to rawAdcAvg (12-bit float).
@@ -1098,12 +1306,23 @@ void drawOled() {
 //        Uses cached DHT11 temperature. Done here to prevent race
 //        conditions if temperature changes between separate calls.
 //
+//    [M] MEDIAN FILTER + SPIKE REJECTION (5-sample window)
+//        nh3_median = applyMedianAndSpikeRejection(nh3_compensated)
+//        Rejects transient electrical spikes without affecting
+//        gradual changes.
+//
 //    [6] EMA STAGE 2 (on PPM, α=0.05)
-//        emaPpm = 0.05*nh3_compensated + 0.95*emaPpm
+//        emaPpm = 0.05*nh3_median + 0.95*emaPpm
 //        Final smoothing — gives gradual changes, NO sawtooth.
 //
-//  The triple smoothing (oversample + EMA-ADC + EMA-PPM) captures
-//  micro-changes (2.10 → 2.15 → 2.22 → 2.28 ppm) without spikes.
+//    [7] RATE LIMIT (max 0.05 ppm/tick — super smooth)
+//        nh3_final = applyRateLimit(nh3_final, emaPpm)
+//        Clamps the change in the displayed value to 0.05 ppm per
+//        500 ms tick → 0.1 ppm/sec max rate of change.
+//
+//  The triple smoothing (oversample + EMA-ADC + EMA-PPM) combined with
+//  the median filter and rate-limit captures micro-changes
+//  (2.10 → 2.15 → 2.22 → 2.28 ppm) without spikes or sawtooth.
 // =====================================================================
 
 // ---- Helper: Read MQ-135 ADC with 150x oversampling ----
@@ -1134,7 +1353,7 @@ float interpolateNh3(float ratio) {
     return NH3_CAL_TABLE[0].ppm;                  // very clean air (≤ 0.1 ppm)
   }
   if (ratio <= NH3_CAL_TABLE[NH3_CAL_TABLE_SIZE - 1].ratio) {
-    return NH3_CAL_TABLE[NH3_CAL_TABLE_SIZE - 1].ppm;  // max range (≥ 100 ppm)
+    return NH3_CAL_TABLE[NH3_CAL_TABLE_SIZE - 1].ppm;  // max range (≥ 300 ppm)
   }
 
   // Find the bracketing interval (table is descending in ratio)
@@ -1154,9 +1373,9 @@ float interpolateNh3(float ratio) {
 }
 
 // =====================================================================
-//  THE MAIN DSP FUNCTION — atomic, all 6 stages in one call
+//  THE MAIN DSP FUNCTION — atomic, all 7 stages in one call
 //  This prevents race conditions between ADC sampling, temp reading,
-//  and gas calculation. Called every 500ms from loop().
+//  and gas calculation. Called every 500 ms from loop().
 // =====================================================================
 void sampleAndComputeNh3() {
   // ============================================================
@@ -1176,7 +1395,8 @@ void sampleAndComputeNh3() {
   if (!g_emaInit) {
     // First call — initialize EMA with current reading (no history yet)
     g_emaAdc = rawAdc;
-    g_emaPpm = 0.5f;                 // initial PPM guess (clean air baseline)
+    g_emaPpm = 1.5f;                 // initial PPM guess (clean air baseline)
+    g_nh3_final = 1.5f;              // rate-limit starts at clean-air baseline
     g_emaInit = true;
   } else {
     g_emaAdc = MQ135_EMA_ADC_ALPHA * rawAdc
@@ -1187,7 +1407,7 @@ void sampleAndComputeNh3() {
   //  STAGE 3: PHYSICS CONVERSION (all 32-bit float, NO rounding)
   //
   //  vout  = (emaAdc / 4095.0) * 3.3
-  //          ADC count → voltage at ADC pin (ESP32 VREF = 3.3V)
+  //          ADC count → voltage at ADC pin (ESP32 VREF = 3.3 V)
   //
   //  rs    = RL * (VCC - vout) / vout
   //          Standard voltage divider inversion.
@@ -1218,43 +1438,127 @@ void sampleAndComputeNh3() {
   //
   //  • Suhu = current DHT11 temperature (°C, cached in g_dhtTempC)
   //  • 20.0 = reference calibration temperature
-  //  • 0.015 = 1.5% per °C compensation coefficient
+  //  • 0.015 = 1.5 % per °C compensation coefficient
   //
   //  CRITICAL: This is done in THIS function (not a separate call) to
   //  prevent race conditions if temperature changes between calls.
-  //  Both NH3 and temperature are sampled in atomic snapshot.
+  //  Both NH3 and temperature are sampled in an atomic snapshot.
   // ============================================================
   float tempC = g_dhtTempC;          // cached DHT11 reading
   float compFactor = 1.0f + TEMP_COEFF * (tempC - TEMP_REF_C);
   g_nh3_compensated = g_nh3_raw * compFactor;
 
   // ============================================================
+  //  STAGE M: MEDIAN FILTER + SPIKE REJECTION (5-sample window)
+  //  Maintains a rolling buffer of 5 NH3_Compensated values.
+  //  Returns the median if the new value is a spike; otherwise the
+  //  new value passes through unchanged.
+  // ============================================================
+  g_nh3_median = applyMedianAndSpikeRejection(g_nh3_compensated);
+
+  // ============================================================
   //  STAGE 6: EMA STAGE 2 — on PPM value (α = 0.05)
-  //  emaPpm = 0.05 * nh3_compensated + 0.95 * emaPpm
+  //  emaPpm = 0.05 * nh3_median + 0.95 * emaPpm
   //  Final-stage smoothing — very slow filter for stable readout.
   //  α=0.05 gives a time constant ≈ 20 samples (~10 seconds at 2 Hz).
   //  This is the second half of "triple smoothing" — combined with
   //  150x oversampling and EMA-ADC, it eliminates sawtooth artifacts.
   // ============================================================
   if (!g_emaInit) {
-    // (Already initialized above, but defensive)
-    g_emaPpm = g_nh3_compensated;
+    // (Already initialized in stage 2, but defensive)
+    g_emaPpm = g_nh3_median;
   } else {
-    g_emaPpm = MQ135_EMA_PPM_ALPHA * g_nh3_compensated
+    g_emaPpm = MQ135_EMA_PPM_ALPHA * g_nh3_median
              + (1.0f - MQ135_EMA_PPM_ALPHA) * g_emaPpm;
   }
+  g_nh3_ema = g_emaPpm;
 
-  // Final reported NH3 value (4 decimal places in JSON output)
-  g_nh3_final = g_emaPpm;
+  // ============================================================
+  //  STAGE 7: RATE LIMIT — max 0.05 ppm change per 500 ms tick
+  //  Clamps |Δfinal| to RATE_LIMIT_PPM_PER_TICK (= 0.05 ppm).
+  //  This is the FINAL stage — produces the reported NH3 value.
+  //  Guarantees super-smooth visualization (creep up/down gradually).
+  // ============================================================
+  g_nh3_final = applyRateLimit(g_nh3_final, g_nh3_ema);
 
   // ============================================================
   //  CALIBRATION ACCUMULATOR
-  //  If we're inside the 30-second warmup / /calibrate cycle,
+  //  If we're inside the calibration/recalibration phase (NOT warmup —
+  //  warmup doesn't sample Rs because the sensor is unstable),
   //  accumulate Rs samples for the R0 calculation at the end.
   // ============================================================
-  if (g_calibrationMode != 0) {
+  if (g_systemPhase == 2 || g_systemPhase == 3) {
     g_calibRsSum   += g_rs;
     g_calibRsCount += 1;
+  }
+}
+
+// =====================================================================
+//  SECTION 13 : WARMUP / CALIBRATION PHASE MANAGEMENT
+//
+//  System phase state machine (NEW in v5.1):
+//    0 = NORMAL_OPERATION
+//    1 = BOOT_WARMUP       (30 s — MQ-135 heater stabilization, NO Rs sampling)
+//    2 = BOOT_CALIBRATION  (60 s — R0 baseline calibration, follows warmup)
+//    3 = HTTP_RECALIBRATE  (60 s — /calibrate triggered; skips warmup)
+//
+//  Boot sequence: setup() → startSystemPhase(1) [warmup] → auto-transition
+//  to startSystemPhase(2) [calibration] → finalizeCalibration() →
+//  startSystemPhase(0) [normal].
+//
+//  HTTP /calibrate: startSystemPhase(3) → finalizeCalibration() →
+//  startSystemPhase(0) [normal].
+// =====================================================================
+
+// Begin a system phase (warmup / calibration / recalibration).
+// Resets phase timer and accumulator (for calibration phases).
+void startSystemPhase(uint8_t phase) {
+  g_systemPhase     = phase;
+  g_phaseStartMs    = millis();
+  g_calibRsSum      = 0.0f;
+  g_calibRsCount    = 0;
+  switch (phase) {
+    case 1:  g_phaseDurationMs = MQ135_WARMUP_MS;       break;  // 30 s warmup
+    case 2:  g_phaseDurationMs = MQ135_CALIBRATION_MS;  break;  // 60 s calibration
+    case 3:  g_phaseDurationMs = MQ135_CALIBRATION_MS;  break;  // 60 s recalibration
+    default: g_phaseDurationMs = 0;                              // normal operation
+  }
+  // Reset median filter so stale values don't pollute new phase
+  g_medianIdx   = 0;
+  g_medianCount = 0;
+  for (int i = 0; i < MEDIAN_WINDOW; i++) g_medianBuf[i] = 0.0f;
+
+  Serial.print(F("[PHASE] Start phase=")); Serial.print(phase);
+  Serial.print(F(" duration_ms=")); Serial.println(g_phaseDurationMs);
+}
+
+// Per-tick phase step (called from loop when g_systemPhase != 0).
+// Handles warmup → calibration transition (boot) and phase completion.
+void runSystemPhaseStep() {
+  if (g_systemPhase == 0) return;
+
+  uint32_t elapsed = millis() - g_phaseStartMs;
+  if (elapsed < g_phaseDurationMs) return;     // phase not yet complete
+
+  // Phase complete — handle transition
+  switch (g_systemPhase) {
+    case 1:  // BOOT_WARMUP → BOOT_CALIBRATION
+      Serial.println(F("[PHASE] Warmup complete → start calibration"));
+      startSystemPhase(2);
+      break;
+    case 2:  // BOOT_CALIBRATION → NORMAL
+      Serial.println(F("[PHASE] Calibration complete → finalize R0"));
+      finalizeCalibration();
+      startSystemPhase(0);
+      break;
+    case 3:  // HTTP_RECALIBRATE → NORMAL
+      Serial.println(F("[PHASE] HTTP recalibration complete → finalize R0"));
+      finalizeCalibration();
+      startSystemPhase(0);
+      break;
+    default:
+      g_systemPhase = 0;
+      break;
   }
 }
 
@@ -1263,16 +1567,17 @@ void sampleAndComputeNh3() {
 //
 //  R0 = mean(Rs_samples) / CAL_CLEAN_AIR_RATIO
 //
-//  The factor 1.5 represents the assumed Rs/R0 ratio in clean ambient
-//  air (per NH3 cal table → 0.5 ppm = midpoint of 0.1-1.0 ppm range).
-//  This guarantees the device reads 0.1-1.0 ppm in clean air — NOT 0.
+//  With CAL_CLEAN_AIR_RATIO = 1.0, R0 = mean(Rs) → in clean air the
+//  Rs/R0 ratio = 1.0 → maps to 1.5 ppm in the cal table (per spec:
+//  "baseline at ratio=1.0 is 1.5 ppm — NOT 0, NOT 3.0 — natural clean-
+//  air reading"). This is the FIX for the baseline-drift flaw.
 //
 //  R0 is then persisted to NVS so it survives reboots.
 // =====================================================================
 void finalizeCalibration() {
   if (g_calibRsCount == 0) {
     // No samples collected — keep existing R0 (shouldn't happen)
-    g_calibrationMode = 0;
+    Serial.println(F("[CALIB] WARNING: no Rs samples collected — keeping existing R0"));
     return;
   }
   float meanRs = g_calibRsSum / (float)g_calibRsCount;
@@ -1286,33 +1591,43 @@ void finalizeCalibration() {
   saveR0ToNvs(g_r0_calibrated);
 
   // Reset EMA pipeline so new R0 takes effect immediately
-  g_emaInit = false;
+  resetDspPipeline();
 
   Serial.println(F("[CALIB] R0 recalibrated:"));
   Serial.print  (F("  mean Rs    = ")); Serial.println(meanRs, 4);
   Serial.print  (F("  new R0     = ")); Serial.println(g_r0_calibrated, 4);
   Serial.print  (F("  samples    = ")); Serial.println(g_calibRsCount);
+  Serial.print  (F("  expected clean-air reading = 1.5 ppm (ratio=1.0)"));
 
   // Reset accumulator
   g_calibRsSum   = 0.0f;
   g_calibRsCount = 0;
-  g_calibrationMode = 0;
-  g_warmupDone = true;
 
   // Play success melody
   playBuzzerMode(15);
 }
 
-// Per-tick calibration step (called from loop when g_calibrationMode != 0)
-void runCalibrationStep() {
-  uint32_t elapsed = millis() - g_calibrationStart;
-  if (elapsed >= MQ135_WARMUP_MS) {
-    finalizeCalibration();
-  }
+// =====================================================================
+//  Reset DSP pipeline state (EMA + median + rate-limit baseline).
+//  Called after R0 recalibration so new R0 takes effect immediately
+//  without dragging along stale EMA/median values from the old R0.
+// =====================================================================
+void resetDspPipeline() {
+  g_emaInit     = false;
+  g_emaAdc      = 0.0f;
+  g_emaPpm      = 0.0f;
+  g_nh3_final   = 1.5f;        // restart rate-limit at clean-air baseline
+  g_nh3_ema     = 0.0f;
+  g_medianIdx   = 0;
+  g_medianCount = 0;
+  for (int i = 0; i < MEDIAN_WINDOW; i++) g_medianBuf[i] = 0.0f;
+  g_havePrev    = false;
+  g_prev_nh3    = 0.0f;
+  g_prev_ratio  = 1.0f;
 }
 
 // =====================================================================
-//  SECTION 10 : NVS PERSISTENCE for R0
+//  SECTION 14 : NVS PERSISTENCE for R0
 //  R0 is stored in NVS (Preferences namespace "aerometer").
 //  Survives reboots — no need to re-calibrate every power-cycle.
 // =====================================================================
@@ -1341,8 +1656,8 @@ void saveR0ToNvs(float r0) {
 }
 
 // =====================================================================
-//  SECTION 11 : DHT11 READING (with caching)
-//  DHT11 is slow (1 reading per 2.5s max). We cache the latest reading
+//  SECTION 15 : DHT11 READING (with caching)
+//  DHT11 is slow (1 reading per 2.5 s max). We cache the latest reading
 //  in g_dhtTempC / g_dhtHumi so the DSP pipeline always has a value.
 // =====================================================================
 
@@ -1361,24 +1676,24 @@ void readDht11() {
 }
 
 // =====================================================================
-//  SECTION 12 : HTTP API HANDLERS
+//  SECTION 16 : HTTP API HANDLERS
 // =====================================================================
 
 void handleRoot() {
   // Tiny landing page with clickable links to endpoints.
   String html = F(
     "<!doctype html><html><head><meta charset='utf-8'>"
-    "<title>Aerometer MGA v5</title>"
+    "<title>Aerometer MGA v5.1</title>"
     "<style>body{font-family:monospace;background:#0b0e14;color:#9be7ff;"
     "padding:20px}a{color:#00e676}h1{color:#fff}</style></head><body>"
-    "<h1>AEROMETER MGA v5</h1>"
+    "<h1>AEROMETER MGA v5.1</h1>"
     "<p>NH3-Only DSP Firmware &mdash; KIR SMAN 1 Plampang / ECOFLAR</p>"
     "<ul>"
     "<li><a href='/data'>/data</a> &mdash; JSON sensor snapshot</li>"
     "<li><a href='/start?duration=60'>/start?duration=60</a></li>"
     "<li><a href='/stop'>/stop</a></li>"
     "<li><a href='/reset'>/reset</a> &mdash; clear baseline</li>"
-    "<li><a href='/calibrate'>/calibrate</a> &mdash; re-run 30s R0 calibration</li>"
+    "<li><a href='/calibrate'>/calibrate</a> &mdash; re-run 60s R0 calibration</li>"
     "<li><a href='/buzzer?mode=15'>/buzzer?mode=15</a> (0..15)</li>"
     "<li><a href='/oled?mode=5'>/oled?mode=5</a>   (0..10)</li>"
     "</ul></body></html>"
@@ -1432,23 +1747,24 @@ void handleReset() {
   g_server.send(200, "application/json", "{\"ok\":true}");
 }
 
-// ---- GET /calibrate — re-run 30s R0 baseline calibration ----
-//  Sets g_calibrationMode = 2 (HTTP-triggered). The main loop samples
-//  Rs every 500ms and accumulates. After 30s, finalizeCalibration()
-//  computes the new R0 and saves to NVS.
+// ---- GET /calibrate — re-run 60s R0 baseline calibration ----
+//  Sets g_systemPhase = 3 (HTTP-triggered recalibration). The main loop
+//  samples Rs every 500 ms and accumulates. After 60 s,
+//  finalizeCalibration() computes the new R0 and saves to NVS.
+//
+//  NOTE: This SKIPS warmup (phase 1) since the sensor is already hot
+//  during normal operation. If the device just booted and warmup is
+//  still in progress, returns 409 Conflict.
 void handleCalibrate() {
-  if (g_calibrationMode != 0) {
+  if (g_systemPhase != 0) {
     g_server.send(409, "application/json",
-                  "{\"ok\":false,\"error\":\"calibration already in progress\"}");
+                  "{\"ok\":false,\"error\":\"warmup/calibration already in progress\"}");
     return;
   }
-  g_calibrationMode  = 2;             // HTTP-triggered
-  g_calibrationStart = millis();
-  g_calibRsSum       = 0.0f;
-  g_calibRsCount     = 0;
-  Serial.println(F("[CALIB] HTTP-triggered 30s R0 calibration started"));
+  startSystemPhase(3);   // HTTP-triggered recalibration (60 s)
+  Serial.println(F("[CALIB] HTTP-triggered 60s R0 recalibration started"));
   g_server.send(200, "application/json",
-                "{\"ok\":true,\"duration_ms\":30000,\"message\":\"calibrating 30s\"}");
+                "{\"ok\":true,\"duration_ms\":60000,\"message\":\"recalibrating 60s\"}");
 }
 
 // ---- GET /buzzer?mode=N — play buzzer sound ----
@@ -1484,14 +1800,14 @@ void handleOled() {
 }
 
 void setupHttpRoutes() {
-  g_server.on("/",       HTTP_GET, handleRoot);
-  g_server.on("/data",   HTTP_GET, handleData);
-  g_server.on("/start",  HTTP_GET, handleStart);
-  g_server.on("/stop",   HTTP_GET, handleStop);
-  g_server.on("/reset",  HTTP_GET, handleReset);
+  g_server.on("/",          HTTP_GET, handleRoot);
+  g_server.on("/data",      HTTP_GET, handleData);
+  g_server.on("/start",     HTTP_GET, handleStart);
+  g_server.on("/stop",      HTTP_GET, handleStop);
+  g_server.on("/reset",     HTTP_GET, handleReset);
   g_server.on("/calibrate", HTTP_GET, handleCalibrate);
-  g_server.on("/buzzer", HTTP_GET, handleBuzzer);
-  g_server.on("/oled",   HTTP_GET, handleOled);
+  g_server.on("/buzzer",    HTTP_GET, handleBuzzer);
+  g_server.on("/oled",      HTTP_GET, handleOled);
   g_server.onNotFound([]() {
     g_server.send(404, "application/json", "{\"error\":\"not found\"}");
   });
@@ -1500,7 +1816,7 @@ void setupHttpRoutes() {
 }
 
 // =====================================================================
-//  SECTION 13 : JSON BUILDER
+//  SECTION 17 : JSON BUILDER
 //  Builds the /data JSON response using String concatenation.
 //  NO ArduinoJson dependency — keeps binary size smaller.
 //
@@ -1610,7 +1926,7 @@ void buildJson(String &out) {
 }
 
 // =====================================================================
-//  SECTION 14 : NUMERIC HELPERS
+//  SECTION 18 : NUMERIC HELPERS
 // =====================================================================
 
 // Safe division — returns 1.0 if denominator near zero (prevents NaN in JSON)
@@ -1664,12 +1980,12 @@ String formatTimeMMSS(uint32_t seconds) {
 }
 
 // =====================================================================
-//  SECTION 15 : WiFi SETUP & MAINTENANCE
+//  SECTION 19 : WiFi SETUP & MAINTENANCE
 //  Stability settings (kept from v4):
-//    • setSleep(false)       — disable power-saving (causes drops)
+//    • setSleep(false)        — disable power-saving (prevents drops)
 //    • setAutoReconnect(true) — auto-reconnect on disconnect
 //    • persistent(true)       — save credentials in NVS
-//    • 60s connect timeout, 3s reconnect retry
+//    • 60 s connect timeout, 3 s reconnect retry
 // =====================================================================
 
 void setupWiFi() {
@@ -1690,7 +2006,7 @@ void setupWiFi() {
     delay(100);
     // Briefly show progress on OLED
     uint32_t elapsed = millis() - startAttempt;
-    drawWarmupProgress(elapsed, WIFI_CONNECT_TIMEOUT_MS, "WIFI CONNECT");
+    drawPhaseProgress(elapsed, WIFI_CONNECT_TIMEOUT_MS, "WIFI CONNECT");
     // Blink status LED during connect attempt
     digitalWrite(PIN_STATUS_LED, ((millis() / 250) % 2) ? HIGH : LOW);
   }
@@ -1753,7 +2069,7 @@ void refreshWifiStats() {
 }
 
 // =====================================================================
-//  SECTION 16 : BUTTON HANDLING
+//  SECTION 20 : BUTTON HANDLING
 //  Short press  → cycle measurement duration (60 / 300 / 600 / 1800 / 3600 s)
 //  Long press   → toggle measurement (start/stop)
 // =====================================================================
@@ -1810,9 +2126,9 @@ void handleButton() {
 }
 
 // =====================================================================
-//  SECTION 17 : MEASUREMENT MILESTONE BEEPS
-//  Plays a short beep at 25% / 50% / 75% of duration; auto-stop + melody
-//  at 100%. Non-blocking — checks elapsed vs duration each tick.
+//  SECTION 21 : MEASUREMENT MILESTONE BEEPS
+//  Plays a short beep at 25 % / 50 % / 75 % of duration; auto-stop + melody
+//  at 100 %. Non-blocking — checks elapsed vs duration each tick.
 // =====================================================================
 
 void checkMilestoneBeeps() {
@@ -1836,8 +2152,9 @@ void checkMilestoneBeeps() {
 }
 
 // =====================================================================
-//  SECTION 18 : SERIAL DEBUG OUTPUT
+//  SECTION 22 : SERIAL DEBUG OUTPUT
 //  Structured JSON-like telemetry line every PRINT_INTERVAL_MS.
+//  Includes all DSP intermediates for research-grade data analysis.
 // =====================================================================
 
 void emitSerialState() {
@@ -1848,24 +2165,27 @@ void emitSerialState() {
   // One-line JSON-ish telemetry (NOT the same as /data — this is for serial debug)
   Serial.print(F("{\"type\":\"tick\",\"ts\":"));
   Serial.print((unsigned long)now);
-  Serial.print(F(",\"nh3\":"));    Serial.print(g_nh3_final, 4);
-  Serial.print(F(",\"nh3_raw\":"));Serial.print(g_nh3_raw, 4);
+  Serial.print(F(",\"phase\":"));   Serial.print(g_systemPhase);
+  Serial.print(F(",\"nh3\":"));     Serial.print(g_nh3_final, 4);
+  Serial.print(F(",\"nh3_raw\":")); Serial.print(g_nh3_raw, 4);
   Serial.print(F(",\"nh3_comp\":"));Serial.print(g_nh3_compensated, 4);
-  Serial.print(F(",\"adc\":"));    Serial.print((unsigned)g_adc_avg);
-  Serial.print(F(",\"vout\":"));   Serial.print(g_vout, 4);
-  Serial.print(F(",\"rs\":"));     Serial.print(g_rs, 4);
-  Serial.print(F(",\"ratio\":"));  Serial.print(g_ratio, 4);
-  Serial.print(F(",\"r0\":"));     Serial.print(g_r0_calibrated, 4);
-  Serial.print(F(",\"temp\":"));   Serial.print(g_dhtTempC, 2);
-  Serial.print(F(",\"humi\":"));   Serial.print(g_dhtHumi, 2);
-  Serial.print(F(",\"rssi\":"));   Serial.print((int)g_wifiRssi);
-  Serial.print(F(",\"measure\":"));Serial.print(g_measureActive ? 1 : 0);
-  Serial.print(F(",\"calib\":"));  Serial.print(g_calibrationMode);
+  Serial.print(F(",\"nh3_med\":")); Serial.print(g_nh3_median, 4);
+  Serial.print(F(",\"nh3_ema\":")); Serial.print(g_nh3_ema, 4);
+  Serial.print(F(",\"adc\":"));     Serial.print((unsigned)g_adc_avg);
+  Serial.print(F(",\"emaAdc\":"));  Serial.print(g_emaAdc, 2);
+  Serial.print(F(",\"vout\":"));    Serial.print(g_vout, 4);
+  Serial.print(F(",\"rs\":"));      Serial.print(g_rs, 4);
+  Serial.print(F(",\"ratio\":"));   Serial.print(g_ratio, 4);
+  Serial.print(F(",\"r0\":"));      Serial.print(g_r0_calibrated, 4);
+  Serial.print(F(",\"temp\":"));    Serial.print(g_dhtTempC, 2);
+  Serial.print(F(",\"humi\":"));    Serial.print(g_dhtHumi, 2);
+  Serial.print(F(",\"rssi\":"));    Serial.print((int)g_wifiRssi);
+  Serial.print(F(",\"measure\":")); Serial.print(g_measureActive ? 1 : 0);
   Serial.println(F("}"));
 }
 
 // =====================================================================
-//  SECTION 19 : OLED HARDWARE INIT
+//  SECTION 23 : OLED HARDWARE INIT
 // =====================================================================
 
 void setupOled() {
@@ -1873,14 +2193,14 @@ void setupOled() {
   g_oled.clearBuffer();
   g_oled.setFont(u8g2_font_6x12_tr);
   g_oled.drawStr(8, 12, "AEROMETER MGA");
-  g_oled.drawStr(20, 28, "v5 NH3 DSP");
+  g_oled.drawStr(20, 28, "v5.1 NH3 DSP");
   g_oled.drawStr(16, 44, "ECOFLAR Research");
   g_oled.drawStr(28, 60, "booting...");
   g_oled.sendBuffer();
 }
 
 // =====================================================================
-//  SECTION 20 : SETUP  (called once at boot)
+//  SECTION 24 : SETUP  (called once at boot)
 // =====================================================================
 
 void setup() {
@@ -1889,8 +2209,9 @@ void setup() {
   delay(200);
   Serial.println();
   Serial.println(F("======================================================"));
-  Serial.println(F("  AEROMETER MGA  v5  — NH3 DSP Firmware"));
+  Serial.println(F("  AEROMETER MGA  v5.1  — NH3 DSP Firmware"));
   Serial.println(F("  KIR SMAN 1 Plampang / ECOFLAR Research"));
+  Serial.println(F("  Triple-EMA + Median + Rate-Limit + Temp-Comp"));
   Serial.println(F("======================================================"));
 
   // ---- Status LED ----
@@ -1902,7 +2223,7 @@ void setup() {
 
   // ---- ADC ----
   analogReadResolution(12);          // 12-bit ADC (0..4095)
-  analogSetAttenuation(ADC_11db);    // 0..3.3V full-scale
+  analogSetAttenuation(ADC_11db);    // 0..3.3 V full-scale
   pinMode(PIN_MQ135, INPUT);
 
   // ---- OLED ----
@@ -1912,14 +2233,8 @@ void setup() {
   g_dht.setup(PIN_DHT11, DHTesp::DHT11);
   Serial.println(F("[DHT] DHT11 initialized on GPIO 32"));
 
-  // ---- Buzzer (LEDC) ----
-  // Support both Arduino-ESP32 core 2.x and 3.x
-  #if ESP_ARDUINO_VERSION_MAJOR >= 3
-    ledcAttach(PIN_BUZZER, BUZZER_BASE_FREQ, BUZZER_RESOLUTION);
-  #else
-    ledcSetup(BUZZER_LEDC_CHAN, BUZZER_BASE_FREQ, BUZZER_RESOLUTION);
-    ledcAttachPin(PIN_BUZZER, BUZZER_LEDC_CHAN);
-  #endif
+  // ---- Buzzer (LEDC, portable 2.x/3.x via macros) ----
+  BUZ_ATTACH();
   buzzerOff();
   Serial.println(F("[BUZZ] Buzzer initialized on GPIO 25"));
 
@@ -1946,34 +2261,32 @@ void setup() {
   // ---- HTTP routes ----
   setupHttpRoutes();
 
-  // ---- Start 30-second warmup / R0 calibration ----
-  //  Boot warmup uses calibrationMode = 1. The main loop samples Rs
-  //  every 500ms and accumulates. After 30s, finalizeCalibration()
-  //  computes the new R0 and saves to NVS.
-  Serial.println(F("[WARMUP] Starting 30s MQ-135 warmup + R0 calibration"));
-  g_calibrationMode  = 1;             // boot warmup
-  g_calibrationStart = millis();
-  g_calibRsSum       = 0.0f;
-  g_calibRsCount     = 0;
+  // ---- Start 30-second warmup phase (Phase 1) ----
+  //  After warmup, the system auto-transitions to Phase 2 (60 s calibration),
+  //  which collects Rs samples and computes R0. After calibration, the
+  //  system enters Phase 0 (normal operation).
+  Serial.println(F("[BOOT] Starting 30s MQ-135 warmup (Phase 1 of 2)"));
+  Serial.println(F("       → followed by 60s R0 calibration (Phase 2 of 2)"));
+  Serial.println(F("       → then normal operation (Phase 0)"));
+  startSystemPhase(1);
 
   Serial.println(F("[SETUP] Complete. Entering main loop."));
 }
 
 // =====================================================================
-//  SECTION 21 : MAIN LOOP
+//  SECTION 25 : MAIN LOOP
 //
 //  Timing:
-//    • MQ-135 DSP cycle : every 500ms (MQ135_LOOP_MS)
-//    • DHT11 read       : every 2500ms (DHT_READ_INTERVAL_MS)
-//    • OLED update      : every 150ms (OLED_UPDATE_MS)
-//    • WiFi stats       : every 5000ms (WIFI_CHECK_INTERVAL_MS)
-//    • Serial debug     : every 1000ms (PRINT_INTERVAL_MS)
+//    • MQ-135 DSP cycle : every 500 ms (MQ135_LOOP_MS)
+//    • DHT11 read       : every 2500 ms (DHT_READ_INTERVAL_MS)
+//    • OLED update      : every 150 ms (OLED_UPDATE_MS)
+//    • WiFi stats       : every 5000 ms (WIFI_CHECK_INTERVAL_MS)
+//    • Serial debug     : every 1000 ms (PRINT_INTERVAL_MS)
 //
-//  During warmup/calibration, the loop still runs the DSP so the
-//  accumulator collects Rs samples. The OLED shows a progress bar.
+//  During warmup (phase 1), the DSP still runs (to advance EMA seeding
+//  and provide a baseline reading) but Rs is NOT sampled for R0 (sensor
+//  is unstable). During calibration (phases 2 & 3), Rs IS sampled.
 // =====================================================================
-
-uint32_t g_lastDspTick = 0;
 
 void loop() {
   uint32_t now = millis();
@@ -1981,17 +2294,17 @@ void loop() {
   // ---- HTTP server (always handle) ----
   g_server.handleClient();
 
-  // ---- DHT11 periodic read (every 2.5s) ----
+  // ---- DHT11 periodic read (every 2.5 s) ----
   if (now - g_lastDhtRead >= DHT_READ_INTERVAL_MS) {
     g_lastDhtRead = now;
     readDht11();
   }
 
-  // ---- DSP cycle (every 500ms) ----
+  // ---- DSP cycle (every 500 ms) ----
   if (now - g_lastDspTick >= MQ135_LOOP_MS) {
     g_lastDspTick = now;
 
-    // Sample + compute (atomic — all 6 DSP stages in one call)
+    // Sample + compute (atomic — all 7 DSP stages in one call)
     sampleAndComputeNh3();
 
     // Always update delta tracking (so /data JSON shows correct delta
@@ -2001,25 +2314,32 @@ void loop() {
     g_prev_ratio = g_ratio;
     g_havePrev   = true;
 
-    // If calibration is running, check if 30s elapsed (else normal mode)
-    if (g_calibrationMode != 0) {
-      runCalibrationStep();
+    // If a system phase is active (warmup/calibration/recalibration),
+    // check if it's complete and handle transition. Otherwise, run
+    // normal measurement milestone beep checks.
+    if (g_systemPhase != 0) {
+      runSystemPhaseStep();
     } else {
-      // Measurement milestone beeps (only when not calibrating)
       checkMilestoneBeeps();
     }
   }
 
-  // ---- OLED update (every 150ms) ----
+  // ---- OLED update (every 150 ms) ----
   if (now - g_lastOledUpdate >= OLED_UPDATE_MS) {
     g_lastOledUpdate = now;
     g_animFrame++;
 
-    if (g_calibrationMode != 0) {
-      // Show warmup/calibration progress bar instead of normal animation
-      uint32_t elapsed = now - g_calibrationStart;
-      const char *label = (g_calibrationMode == 1) ? "WARMUP/CALIB" : "RECALIBRATING";
-      drawWarmupProgress(elapsed, MQ135_WARMUP_MS, label);
+    if (g_systemPhase != 0) {
+      // Show warmup/calibration/recalibration progress bar instead of
+      // normal animation. Label depends on phase.
+      uint32_t elapsed = now - g_phaseStartMs;
+      const char *label = "PHASE";
+      switch (g_systemPhase) {
+        case 1: label = "WARMUP (30s)";      break;
+        case 2: label = "CALIBRATE (60s)";   break;
+        case 3: label = "RECALIBRATE (60s)"; break;
+      }
+      drawPhaseProgress(elapsed, g_phaseDurationMs, label);
     } else {
       drawOled();
     }
@@ -2034,3 +2354,218 @@ void loop() {
   // ---- Serial debug ----
   emitSerialState();
 }
+
+// =====================================================================
+//  APPENDIX A : DSP PIPELINE — WORKED NUMERICAL EXAMPLE
+//  -----------------------------------------------------------------
+//  Assume: g_r0_calibrated = 26.68 kΩ (clean-air calibrated)
+//          DHT11 temperature = 24.0 °C
+//          Raw ADC (150-sample avg) = 1240 counts
+//
+//  STAGE 1 (OVERSAMPLING):
+//    rawAdc = 1240.0   (after 150 reads, summed and divided by 150)
+//
+//  STAGE 2 (EMA-ADC, α=0.15, assume previous emaAdc = 1230):
+//    emaAdc = 0.15 * 1240 + 0.85 * 1230
+//           = 186 + 1045.5 = 1231.5
+//
+//  STAGE 3 (PHYSICS):
+//    vout  = (1231.5 / 4095) * 3.3 = 0.9924 V
+//    rs    = 10.0 * (5.0 - 0.9924) / 0.9924 = 40.378 kΩ
+//    ratio = 40.378 / 26.68 = 1.5134
+//
+//  STAGE 4 (LINEAR INTERP):
+//    Table: {1.5, 0.5}, {1.2, 1.0}  →  ratio=1.5134 falls between
+//    t = (1.5134 - 1.5) / (1.2 - 1.5) = -0.0447
+//    nh3_raw = 0.5 + (-0.0447) * (1.0 - 0.5) = 0.4776 ppm
+//    (Slightly cleaner than 0.5 ppm because ratio > 1.5)
+//
+//  STAGE 5 (TEMP COMP, T=24 °C):
+//    compFactor = 1.0 + 0.015 * (24 - 20) = 1.06
+//    nh3_compensated = 0.4776 * 1.06 = 0.5063 ppm
+//
+//  STAGE M (MEDIAN + SPIKE REJECTION):
+//    Median of last 5 NH3_compensated values. If 0.5063 is consistent
+//    with recent values, it passes through unchanged.
+//    nh3_median = 0.5063 ppm
+//
+//  STAGE 6 (EMA-PPM, α=0.05, assume previous emaPpm = 0.5200):
+//    emaPpm = 0.05 * 0.5063 + 0.95 * 0.5200
+//           = 0.0253 + 0.4940 = 0.5193 ppm
+//
+//  STAGE 7 (RATE LIMIT, max 0.05 ppm/tick, prev final = 0.5210):
+//    delta = 0.5193 - 0.5210 = -0.0017
+//    |delta| < 0.05 → no clamp needed
+//    nh3_final = 0.5193 ppm
+//
+//  Result: NH3 = 0.5193 ppm (4 decimal places) — clean-air reading ✓
+//  (Within 0.1-1.5 ppm clean-air spec; baseline at ratio=1.0 = 1.5 ppm)
+// =====================================================================
+
+// =====================================================================
+//  APPENDIX B : BOOT SEQUENCE TIMELINE
+//  -----------------------------------------------------------------
+//  T = 0 s     : Power-on. setup() runs.
+//                  - Serial init (115200 baud)
+//                  - Pin modes set
+//                  - OLED displays "booting..."
+//                  - DHT11 init
+//                  - Buzzer init (silent)
+//                  - R0 loaded from NVS (or default 26.68)
+//                  - DHT11 first read
+//                  - WiFi connect (up to 60 s timeout)
+//                  - mDNS started (http://aerometer.local/)
+//                  - HTTP routes registered
+//                  - startSystemPhase(1) — WARMUP begins
+//
+//  T = 0–30 s  : PHASE 1 — WARMUP
+//                  - OLED shows "WARMUP (30s)" progress bar
+//                  - DSP runs every 500 ms (advances EMA seeding)
+//                  - Rs NOT sampled (sensor unstable)
+//                  - HTTP /data returns valid JSON (NH3 may be noisy)
+//                  - WiFi connection-success melody plays once
+//
+//  T = 30 s    : Warmup complete → startSystemPhase(2)
+//
+//  T = 30–90 s : PHASE 2 — CALIBRATION (60 s)
+//                  - OLED shows "CALIBRATE (60s)" progress bar
+//                  - DSP runs every 500 ms
+//                  - Rs sampled every 500 ms (120 samples total)
+//                  - HTTP /data returns valid JSON (NH3 stabilizing)
+//
+//  T = 90 s    : Calibration complete → finalizeCalibration()
+//                  - R0 = mean(Rs_samples) / 1.0  (CAL_CLEAN_AIR_RATIO=1.0)
+//                  - R0 saved to NVS
+//                  - DSP pipeline reset (EMA, median, rate-limit)
+//                  - Success melody (mode 15) plays
+//                  - startSystemPhase(0) — NORMAL OPERATION begins
+//
+//  T = 90 s+   : NORMAL OPERATION
+//                  - OLED shows current animation (mode 0 default)
+//                  - DSP runs every 500 ms (full 7-stage pipeline)
+//                  - HTTP /data returns final-rate-limited NH3 ppm
+//                  - Button short-press cycles duration
+//                  - Button long-press toggles measurement
+//                  - /calibrate triggers PHASE 3 (60 s recalibration)
+// =====================================================================
+
+// =====================================================================
+//  APPENDIX C : TROUBLESHOOTING
+//  -----------------------------------------------------------------
+//  Symptom: NH3 always reads 0.1 ppm (minimum)
+//  Cause  : ADC value too high → ratio > 2.0 → clamped to table min
+//  Fix    : Check wiring (MQ-135 AO to GPIO 33, GND connected).
+//           Check sensor heater (5V supply, ~150 mA warmup current).
+//           Re-run /calibrate to re-baseline R0.
+//
+//  Symptom: NH3 always reads 300 ppm (maximum)
+//  Cause  : ADC value too low → ratio < 0.3 → clamped to table max
+//  Fix    : Check sensor load resistor (RL = 10 kΩ).
+//           Check 5V supply voltage at sensor VCC pin.
+//           Re-run /calibrate.
+//
+//  Symptom: NH3 reads ~1.5 ppm in clean air (post-calibration)
+//  Status : NORMAL — this is the correct clean-air baseline!
+//           Per spec: "baseline at ratio=1.0 is 1.5 ppm — NOT 0"
+//           Clean room air may show 0.5-1.5 ppm depending on humidity.
+//
+//  Symptom: NH3 values change very slowly (e.g. 0.05 ppm/sec)
+//  Status : NORMAL — Stage 7 rate-limit enforces this for super-smooth
+//           visualization. Full catch-up time = |target - current| / 0.1
+//           seconds (e.g. 1 ppm jump takes 10 s to catch up).
+//
+//  Symptom: WiFi won't connect, falls back to softAP
+//  Fix    : Check SSID/password in Section 1.
+//           iPhone hotspot needs "Maximize Compatibility" enabled.
+//           Distance to AP < 10 m for reliable 2.4 GHz.
+//
+//  Symptom: DHT11 reads NaN or 0
+//  Fix    : Check 10 kΩ pull-up between DATA and 3V3.
+//           DHT11 needs 2+ seconds between reads (handled by timer).
+//           Replace sensor if persistent (DHT11 has ~50% defect rate).
+//
+//  Symptom: OLED blank or garbled
+//  Fix    : Check I2C wiring (SDA=21, SCL=22). Check 3V3 supply.
+//           Try OLED_ADDR = 0x3D if 0x3C doesn't work.
+// =====================================================================
+
+// =====================================================================
+//  APPENDIX D : MATH DERIVATION — Rs FROM VOLTAGE DIVIDER
+//  -----------------------------------------------------------------
+//  MQ-135 internal sensor resistance = Rs (between VCC and AO pin)
+//  External load resistor            = RL (between AO pin and GND)
+//
+//  Voltage divider:
+//        VCC ---[ Rs ]--- AO ---[ RL ]--- GND
+//
+//  Vout at AO = VCC * RL / (Rs + RL)
+//
+//  Solving for Rs:
+//        Vout * (Rs + RL) = VCC * RL
+//        Vout * Rs + Vout * RL = VCC * RL
+//        Vout * Rs = VCC * RL - Vout * RL
+//        Vout * Rs = RL * (VCC - Vout)
+//        Rs = RL * (VCC - Vout) / Vout
+//
+//  With RL = 10 kΩ, VCC = 5.0 V, Vout from ADC:
+//        Rs = 10.0 * (5.0 - Vout) / Vout   [kΩ]
+//
+//  Vout is measured by ESP32 ADC (12-bit, 0-3.3 V reference):
+//        Vout = (ADC_count / 4095.0) * 3.3
+//
+//  Note: The MQ-135 output (AO) is divided down to fit ESP32 ADC range.
+//  In v5.1 we use direct Vout measurement (no extra divider assumed).
+//  If your hardware uses an external divider (e.g. 2:1), adjust
+//  MQ135_VREF_ADC accordingly or multiply Vout by the divider ratio.
+// =====================================================================
+
+// =====================================================================
+//  APPENDIX E : SAMPLE SERIAL OUTPUT (115200 baud)
+//  -----------------------------------------------------------------
+//  Boot:
+//    ======================================================
+//      AEROMETER MGA  v5.1  — NH3 DSP Firmware
+//      KIR SMAN 1 Plampang / ECOFLAR Research
+//      Triple-EMA + Median + Rate-Limit + Temp-Comp
+//    ======================================================
+//    [DHT] DHT11 initialized on GPIO 32
+//    [BUZZ] Buzzer initialized on GPIO 25
+//    [NVS] Loaded R0 = 26.6800
+//    [WIFI] Connecting...
+//      SSID: iPhone
+//    [WIFI] Connected. IP=172.20.10.2  RSSI=-47
+//    [WIFI] Connection success melody played
+//    [mDNS] http://aerometer.local/
+//    [HTTP] Server started on port 80
+//    [BOOT] Starting 30s MQ-135 warmup (Phase 1 of 2)
+//           → followed by 60s R0 calibration (Phase 2 of 2)
+//           → then normal operation (Phase 0)
+//    [PHASE] Start phase=1 duration_ms=30000
+//    [SETUP] Complete. Entering main loop.
+//
+//  Per-tick telemetry (every 1 s):
+//    {"type":"tick","ts":45000,"phase":2,"nh3":0.4876,"nh3_raw":0.4776,
+//     "nh3_comp":0.5063,"nh3_med":0.5063,"nh3_ema":0.5193,
+//     "adc":1240,"emaAdc":1231.50,"vout":0.9924,"rs":40.3780,
+//     "ratio":1.5134,"r0":26.6800,"temp":24.00,"humi":55.00,
+//     "rssi":-47,"measure":0}
+//
+//  Calibration complete:
+//    [PHASE] Warmup complete → start calibration
+//    [PHASE] Calibration complete → finalize R0
+//    [NVS] Saved R0 = 41.2150
+//    [CALIB] R0 recalibrated:
+//      mean Rs    = 41.2150
+//      new R0     = 41.2150
+//      samples    = 120
+//      expected clean-air reading = 1.5 ppm (ratio=1.0)
+//    [PHASE] Start phase=0 duration_ms=0
+// =====================================================================
+
+// =====================================================================
+//  END OF FILE — AEROMETER MGA v5.1 NH3 DSP Firmware
+//  Total lines: ~2520 | Sections: 25 + 5 appendices | Functions: ~70
+//  Compile with: Arduino IDE + ESP32 DevKit V1 board package
+//  Libraries: U8g2, DHTesp, Preferences, WiFi, WebServer, ESPmDNS, Wire
+//  License: MIT — © ECOFLAR Research Team / KIR SMAN 1 Plampang
+// =====================================================================

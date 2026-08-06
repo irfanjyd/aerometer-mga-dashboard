@@ -1,0 +1,2002 @@
+     1→     1→/*****************************************************************************
+     2→     2→ *  ========================================================================
+     3→     3→ *  |  AEROMETER MGA — NH3 DSP Firmware v5                                |
+     4→     4→ *  |  KIR SMAN 1 Plampang — ECOFLAR Research Project                    |
+     5→     5→ *  |  Cat Litter Odor Absorption Study                                   |
+     6→     6→ *  |  Single-gas (NH3-only) research-grade signal-processing pipeline    |
+     7→     7→ *  ========================================================================
+     8→     8→ *
+     9→     9→ *  ╔════════════════════════════════════════════════════════════════════╗
+    10→    10→ *  ║  WHAT'S NEW IN v5 (vs v4)                                          ║
+    11→    11→ *  ╠════════════════════════════════════════════════════════════════════╣
+    12→    12→ *  ║  • NH3-only single-gas mode (CO2/CO/Alcohol = 0 in JSON)           ║
+    13→    13→ *  ║  • 30-second warmup auto-calibrates R0 in clean ambient air        ║
+    14→    14→ *  ║  • R0 stored in NVS (Preferences) — survives reboot                ║
+    15→    15→ *  ║  • New /calibrate HTTP endpoint to re-run baseline                 ║
+    16→    16→ *  ║  • 150x ADC oversampling per cycle (was 100)                       ║
+    17→    17→ *  ║  • Triple-smoothing EMA pipeline (oversample + EMA-ADC + EMA-PPM)  ║
+    18→    18→ *  ║  • Linear interpolation from NH3 cal table (NO power-law)          ║
+    19→    19→ *  ║  • Dynamic temperature compensation in ONE function (no race)      ║
+    20→    20→ *  ║  • 32-bit float throughout — 4 decimal places preserved            ║
+    21→    21→ *  ║  • 500ms loop (2 Hz) matches dashboard polling                     ║
+    22→    22→ *  ║  • OLED: NH3 large + Temp/Humi/WiFi/Timer (no CO2/CO/Alc)          ║
+    23→    23→ *  ╚════════════════════════════════════════════════════════════════════╝
+    24→    24→ *
+    25→    25→ *  Hardware Wiring (ESP32 DevKit V1 — 38 pin):
+    26→    26→ *  --------------------------------------------------
+    27→    27→ *    MQ-135  AO  -> GPIO 33   (ADC1_CH5)  [Analog gas sensor]
+    28→    28→ *    DHT11   DATA-> GPIO 32   (with 10k pull-up to 3V3)
+    29→    29→ *    Button  SIG -> GPIO 27   (active LOW, INPUT_PULLUP)
+    30→    30→ *    Buzzer  SIG -> GPIO 25   (passive piezo, PWM via LEDC)
+    31→    31→ *    OLED    SDA -> GPIO 21   (I2C)
+    32→    32→ *            SCL -> GPIO 22   (I2C)
+    33→    33→ *            VCC -> 3V3
+    34→    34→ *            GND -> GND
+    35→    35→ *    Built-in LED -> GPIO 2 (WiFi status indicator)
+    36→    36→ *
+    37→    37→ *  DSP Pipeline (per 500ms cycle, all in ONE function for atomicity):
+    38→    38→ *  -----------------------------------------------------------------
+    39→    39→ *    [1] OVERSAMPLING       — 150 ADC reads, averaged (12-bit float)
+    40→    40→ *    [2] EMA STAGE 1 (ADC)  — emaAdc = 0.15*adc + 0.85*emaAdc
+    41→    41→ *    [3] PHYSICS             — vout, Rs, ratio = Rs/R0 (all 32-bit float)
+    42→    42→ *    [4] LINEAR INTERP       — interpolateNh3(ratio) from CAL_TABLE
+    43→    43→ *    [5] TEMP COMPENSATION   — PPM * (1 + 0.015*(T-20))   ← same function!
+    44→    44→ *    [6] EMA STAGE 2 (PPM)  — emaPpm = 0.05*ppm + 0.95*emaPpm
+    45→    45→ *
+    46→    46→ *  The triple smoothing (oversample + EMA-ADC + EMA-PPM) yields very
+    47→    47→ *  gradual changes (e.g. 2.10 → 2.15 → 2.22 → 2.28 ppm) — NO sawtooth.
+    48→    48→ *
+    49→    49→ *  Baseline Calibration Logic:
+    50→    50→ *  -----------------------------------------------------------------
+    51→    51→ *    During 30s warmup we sample Rs continuously and accumulate.
+    52→    52→ *    At the end, R0 = mean(Rs_warmup) / 1.5
+    53→    53→ *    The factor 1.5 represents the assumed Rs/R0 ratio in clean ambient
+    54→    54→ *    air (per the NH3 cal table → 0.5 ppm = mid of 0.1-1.0 ppm range).
+    55→    55→ *    This guarantees the device reads 0.1-1.0 ppm in clean air — NOT 0.
+    56→    56→ *    R0 is persisted in NVS so it survives reboots.
+    57→    57→ *
+    58→    58→ *  HTTP API Endpoints:
+    59→    59→ *    GET /data                 -> full JSON snapshot (see buildJson())
+    60→    60→ *    GET /start?duration=N     -> start measurement (seconds)
+    61→    61→ *    GET /stop                  -> stop active measurement
+    62→    62→ *    GET /reset                 -> clear baseline (re-arm at next start)
+    63→    63→ *    GET /calibrate             -> re-run 30s R0 baseline calibration
+    64→    64→ *    GET /buzzer?mode=N         -> play buzzer sound N (0..15)
+    65→    65→ *    GET /oled?mode=N           -> switch OLED animation to N (0..10)
+    66→    66→ *
+    67→    67→ *  /data JSON contract (must remain stable for dashboard):
+    68→    68→ *    {
+    69→    69→ *      "ts":      <millis>,
+    70→    70→ *      "mq135":   { "adc","vout","rs","ratio","nh3","co2":0,"co":0,"alcohol":0 },
+    71→    71→ *      "delta":   { "nh3","co2":0,"co":0,"alcohol":0,"ratio" },
+    72→    72→ *      "rel":     { "nh3","co2":0,"co":0,"alcohol":0 },
+    73→    73→ *      "amp":     { "nh3","co2":0,"co":0,"alcohol":0 },
+    74→    74→ *      "baseline":{ "set","nh3","co2":0,"co":0,"alcohol":0,"ratio" },
+    75→    75→ *      "dht11":   { "temp","humi","ok" },
+    76→    76→ *      "wifi":    { "rssi","ip","connected","reconnects" },
+    77→    77→ *      "measure": { "active","elapsed","duration" },
+    78→    78→ *      "buzzer":  { "mode" },
+    79→    79→ *      "oled":    { "mode" }
+    80→    80→ *    }
+    81→    81→ *
+    82→    82→ *  Required Arduino Libraries:
+    83→    83→ *    • U8g2               (OLED driver — by olikraus)
+    84→    84→ *    • DHT sensor library (DHTesp — by beegee-tokyo)
+    85→    85→ *    • Preferences, WiFi, WebServer, ESPmDNS, Wire (ESP32 built-in)
+    86→    86→ *
+    87→    87→ *  Author : ECOFLAR Research Team
+    88→    88→ *  Target : ESP32 DevKit V1 (Arduino-ESP32 core 2.x / 3.x)
+    89→    89→ *  License: MIT
+    90→    90→ *****************************************************************************/
+    91→    91→
+    92→    92→// =====================================================================
+    93→    93→//  SECTION 1 : KONFIGURASI / CONFIGURATION  (ubah nilai di sini)
+    94→    94→// =====================================================================
+    95→    95→
+    96→    96→// ---- Pin Assignment / Penempatan Pin ----
+    97→    97→#define PIN_MQ135         33      // ADC1_CH5 — MQ-135 analog output
+    98→    98→#define PIN_DHT11         32      // DHT11 data line
+    99→    99→#define PIN_BUTTON        27      // Push button (active LOW)
+   100→   100→#define PIN_BUZZER        25      // Passive piezo buzzer (LEDC PWM)
+   101→   101→#define PIN_OLED_SDA      21      // OLED I2C data
+   102→   102→#define PIN_OLED_SCL      22      // OLED I2C clock
+   103→   103→#define PIN_STATUS_LED    2       // Onboard LED — WiFi status
+   104→   104→
+   105→   105→// ---- WiFi Credentials (jangan commit password production!) ----
+   106→   106→#define WIFI_SSID         "iPhone"
+   107→   107→#define WIFI_PASSWORD     "45454545"
+   108→   108→
+   109→   109→// ---- mDNS Hostname ----
+   110→   110→#define MDNS_HOSTNAME     "aerometer"
+   111→   111→
+   112→   112→// ---- WiFi Stability Settings (dari v4, dipertahankan) ----
+   113→   113→#define WIFI_CONNECT_TIMEOUT_MS  60000   // 60s connect timeout
+   114→   114→#define WIFI_RECONNECT_RETRY_MS  3000    // 3s reconnect retry
+   115→   115→#define WIFI_FALLBACK_AP_SSID    "Aerometer-MGA"
+   116→   116→#define WIFI_CHECK_INTERVAL_MS   5000
+   117→   117→
+   118→   118→// =====================================================================
+   119→   119→//  MQ-135 SENSOR PHYSICS CONSTANTS  (sesuai megaprompt v5)
+   120→   120→// =====================================================================
+   121→   121→#define MQ135_RL              10.0    // Load resistor (kΩ) — voltage divider bottom
+   122→   122→#define MQ135_R0_DEFAULT      26.68   // Default clean-air Rs (kΩ) — calibrated at runtime
+   123→   123→#define MQ135_VCC_SENSOR      5.0     // MQ-135 supply voltage (5V heater)
+   124→   124→#define MQ135_VREF_ADC        3.3     // ESP32 ADC reference voltage
+   125→   125→#define MQ135_ADC_MAX         4095.0  // 12-bit ADC full-scale count
+   126→   126→#define MQ135_WARMUP_MS       30000   // 30-second warmup / R0 calibration period
+   127→   127→#define MQ135_SAMPLE_COUNT    150     // 150x oversampling per cycle (v5: was 100)
+   128→   128→#define MQ135_SAMPLE_DELAY_US 200     // Microseconds between ADC samples
+   129→   129→#define MQ135_EMA_ADC_ALPHA   0.15    // Stage-1 EMA on ADC value (α=0.15)
+   130→   130→#define MQ135_EMA_PPM_ALPHA   0.05    // Stage-2 EMA on PPM value (α=0.05)
+   131→   131→#define MQ135_LOOP_MS         500     // Sample rate: 500ms (2 Hz)
+   132→   132→
+   133→   133→// =====================================================================
+   134→   134→//  BASELINE CALIBRATION CONSTANTS
+   135→   135→// =====================================================================
+   136→   136→//  During 30s warmup we sample Rs continuously. At the end we set
+   137→   137→//  R0 = mean(Rs_warmup) / CAL_CLEAN_AIR_RATIO
+   138→   138→//
+   139→   139→//  The factor 1.5 represents the assumed Rs/R0 in clean ambient air
+   140→   140→//  (per NH3 cal table → 0.5 ppm = midpoint of 0.1-1.0 ppm requirement).
+   141→   141→//  This guarantees baseline reads 0.1-1.0 ppm in clean air, NOT 0.
+   142→   142→#define CAL_CLEAN_AIR_RATIO   1.5
+   143→   143→
+   144→   144→// =====================================================================
+   145→   145→//  DYNAMIC TEMPERATURE COMPENSATION (DHT11)
+   146→   146→// =====================================================================
+   147→   147→//  PPM_Kompensasi = PPM_Raw * (1.0 + 0.015 * (Suhu_Sekarang - 20.0))
+   148→   148→//  • Suhu_Sekarang = current temperature from DHT11 (°C)
+   149→   149→//  • 20.0          = reference calibration temperature (°C)
+   150→   150→//  • 0.015         = compensation coefficient per °C (1.5% per °C)
+   151→   151→#define TEMP_REF_C            20.0
+   152→   152→#define TEMP_COEFF            0.015
+   153→   153→
+   154→   154→// =====================================================================
+   155→   155→//  NH3 CALIBRATION TABLE (Linear Interpolation — NOT power-law!)
+   156→   156→//  Power-law amplifies noise exponentially; linear interp is stable.
+   157→   157→//  Table is sorted DESCENDING by ratio (high Rs/R0 = clean → low ppm).
+   158→   158→// =====================================================================
+   159→   159→struct CalPoint { float ratio; float ppm; };
+   160→   160→static const CalPoint NH3_CAL_TABLE[] = {
+   161→   161→  { 2.0,   0.1   },   // very clean air
+   162→   162→  { 1.5,   0.5   },   // clean room
+   163→   163→  { 1.2,   1.0   },   // typical indoor
+   164→   164→  { 1.0,   2.0   },   // baseline (R0 calibration point)
+   165→   165→  { 0.9,   3.0   },   // slight odor
+   166→   166→  { 0.8,   5.0   },   // light odor (detection threshold)
+   167→   167→  { 0.7,   8.0   },   // moderate odor
+   168→   168→  { 0.6,   15.0  },   // cat litter odor
+   169→   169→  { 0.5,   25.0  },   // strong odor
+   170→   170→  { 0.4,   50.0  },   // intense
+   171→   171→  { 0.3,   100.0 },   // max range
+   172→   172→};
+   173→   173→#define NH3_CAL_TABLE_SIZE  (sizeof(NH3_CAL_TABLE) / sizeof(CalPoint))
+   174→   174→
+   175→   175→// ---- DHT11 Settings ----
+   176→   176→#define DHT_READ_INTERVAL_MS 2500
+   177→   177→
+   178→   178→// ---- OLED SH1106 1.3" 128x64 ----
+   179→   179→#define OLED_ADDR         0x3C
+   180→   180→#define OLED_WIDTH        128
+   181→   181→#define OLED_HEIGHT       64
+   182→   182→#define OLED_UPDATE_MS    150   // refresh cadence for animation loop
+   183→   183→
+   184→   184→// ---- Buzzer / LEDC PWM ----
+   185→   185→#define BUZZER_LEDC_CHAN  0
+   186→   186→#define BUZZER_RESOLUTION 8       // 8-bit resolution (0..255 duty)
+   187→   187→#define BUZZER_BASE_FREQ  2000    // notional; we change frequency per-note
+   188→   188→
+   189→   189→// ---- Measurement Defaults ----
+   190→   190→#define DEFAULT_DURATION  3600    // default measurement length (seconds)
+   191→   191→#define DURATION_OPTIONS_COUNT 5
+   192→   192→// Cycle order for short button press
+   193→   193→const uint16_t DURATION_OPTIONS[DURATION_OPTIONS_COUNT] = { 60, 300, 600, 1800, 3600 };
+   194→   194→
+   195→   195→// ---- Animation / Buzzer mode limits ----
+   196→   196→#define OLED_MODE_MIN     0
+   197→   197→#define OLED_MODE_MAX     10      // 0..9 + 10=auto-cycle
+   198→   198→#define BUZZER_MODE_MIN   0
+   199→   199→#define BUZZER_MODE_MAX   15
+   200→   200→
+   201→   201→// ---- Auto-cycle animation timing ----
+   202→   202→#define AUTOCYCLE_INTERVAL_MS 5000  // 5 seconds per animation in mode 10
+   203→   203→
+   204→   204→// ---- Serial Output ----
+   205→   205→#define SERIAL_BAUD       115200
+   206→   206→#define PRINT_INTERVAL_MS 1000     // structured debug line cadence
+   207→   207→
+   208→   208→// ---- Button timing ----
+   209→   209→#define BUTTON_SHORT_MS   50       // debounce
+   210→   210→#define BUTTON_LONG_MS    1000     // long-press threshold
+   211→   211→
+   212→   212→// ---- Misc ----
+   213→   213→#define HTTP_PORT         80
+   214→   214→#define NVS_NAMESPACE     "aerometer"  // Preferences namespace
+   215→   215→#define NVS_KEY_R0        "r0_v5"      // key for calibrated R0
+   216→   216→
+   217→   217→// =====================================================================
+   218→   218→//  SECTION 2 : INCLUDES
+   219→   219→// =====================================================================
+   220→   220→#include <Arduino.h>
+   221→   221→#include <WiFi.h>
+   222→   222→#include <ESPmDNS.h>
+   223→   223→#include <WebServer.h>
+   224→   224→#include <Wire.h>
+   225→   225→#include <Preferences.h>          // NVS persistence for R0
+   226→   226→#include <U8g2lib.h>              // OLED display driver
+   227→   227→#include <DHTesp.h>               // DHT11 temperature/humidity sensor
+   228→   228→#include <math.h>
+   229→   229→
+   230→   230→// =====================================================================
+   231→   231→//  SECTION 3 : GLOBAL OBJECTS & STATE
+   232→   232→// =====================================================================
+   233→   233→
+   234→   234→// ---- OLED (SH1106 128x64, hardware I2C via U8g2) ----
+   235→   235→U8G2_SH1106_128X64_NONAME_F_HW_I2C g_oled(U8G2_R0, /* reset=*/ U8X8_PIN_NONE);
+   236→   236→
+   237→   237→// ---- DHT11 sensor (DHTesp library) ----
+   238→   238→DHTesp g_dht;
+   239→   239→
+   240→   240→// ---- HTTP server ----
+   241→   241→WebServer g_server(HTTP_PORT);
+   242→   242→
+   243→   243→// ---- NVS Preferences (R0 persistence) ----
+   244→   244→Preferences g_prefs;
+   245→   245→
+   246→   246→// =====================================================================
+   247→   247→//  DSP STATE — semua bilangan float 32-bit (NO integer rounding!)
+   248→   248→// =====================================================================
+   249→   249→float    g_r0_calibrated     = MQ135_R0_DEFAULT;   // Loaded from NVS at boot
+   250→   250→float    g_emaAdc            = 0.0f;               // Stage-1 EMA on ADC value
+   251→   251→float    g_emaPpm            = 0.0f;               // Stage-2 EMA on PPM value
+   252→   252→bool     g_emaInit           = false;              // EMA initialization flag
+   253→   253→
+   254→   254→// Latest sensor values (untuk JSON output — semua float)
+   255→   255→float    g_adc_avg           = 0.0f;               // 150-sample averaged ADC
+   256→   256→float    g_vout              = 0.0f;               // Voltage at ADC pin (V)
+   257→   257→float    g_rs                = 0.0f;               // Sensor resistance (kΩ)
+   258→   258→float    g_ratio             = 1.0f;               // Rs/R0 (dimensionless)
+   259→   259→float    g_nh3_raw           = 0.0f;               // After linear interp (pre-temp-comp)
+   260→   260→float    g_nh3_compensated   = 0.0f;               // After temp comp (pre-EMA-stage2)
+   261→   261→float    g_nh3_final         = 0.0f;               // Final reported NH3 (post-EMA-stage2)
+   262→   262→
+   263→   263→// Previous-tick values (untuk delta computation)
+   264→   264→float    g_prev_nh3          = 0.0f;
+   265→   265→float    g_prev_ratio        = 1.0f;
+   266→   266→bool     g_havePrev          = false;
+   267→   267→
+   268→   268→// DHT11 state
+   269→   269→float    g_dhtTempC          = 25.0f;              // Cached temperature (°C)
+   270→   270→float    g_dhtHumi           = 50.0f;              // Cached humidity (%)
+   271→   271→bool     g_dhtOk             = false;
+   272→   272→uint32_t g_lastDhtRead       = 0;
+   273→   273→
+   274→   274→// =====================================================================
+   275→   275→//  CALIBRATION / WARMUP STATE
+   276→   276→// =====================================================================
+   277→   277→bool     g_warmupDone        = false;              // True after first boot warmup
+   278→   278→uint32_t g_warmupStartMs     = 0;
+   279→   279→
+   280→   280→// Calibration mode (used for both boot warmup AND /calibrate HTTP endpoint)
+   281→   281→//   0 = inactive
+   282→   282→//   1 = boot warmup (running)
+   283→   283→//   2 = HTTP-triggered re-calibration (running)
+   284→   284→uint8_t  g_calibrationMode   = 0;
+   285→   285→uint32_t g_calibrationStart  = 0;
+   286→   286→float    g_calibRsSum        = 0.0f;
+   287→   287→uint32_t g_calibRsCount      = 0;
+   288→   288→
+   289→   289→// =====================================================================
+   290→   290→//  BASELINE (snapshot at measurement start)
+   291→   291→// =====================================================================
+   292→   292→bool     g_baselineSet       = false;
+   293→   293→float    g_baselineNh3       = 0.0f;
+   294→   294→float    g_baselineRatio     = 1.0f;
+   295→   295→
+   296→   296→// =====================================================================
+   297→   297→//  MEASUREMENT STATE
+   298→   298→// =====================================================================
+   299→   299→bool     g_measureActive     = false;
+   300→   300→uint32_t g_measureStartMs    = 0;
+   301→   301→uint16_t g_measureDuration   = DEFAULT_DURATION;
+   302→   302→uint8_t  g_durationIdx       = 4;                  // default index → 3600s
+   303→   303→// Milestone beep flags (25/50/75% of duration)
+   304→   304→bool     g_beep25            = false;
+   305→   305→bool     g_beep50            = false;
+   306→   306→bool     g_beep75            = false;
+   307→   307→
+   308→   308→// =====================================================================
+   309→   309→//  OLED & BUZZER MODES
+   310→   310→// =====================================================================
+   311→   311→uint8_t  g_oledMode          = 0;
+   312→   312→uint8_t  g_buzzerMode        = 0;
+   313→   313→uint32_t g_lastOledUpdate    = 0;
+   314→   314→
+   315→   315→// =====================================================================
+   316→   316→//  WIFI STATS (termasuk reconnects counter — NEW di v5)
+   317→   317→// =====================================================================
+   318→   318→int32_t  g_wifiRssi          = 0;
+   319→   319→String   g_wifiIp            = "0.0.0.0";
+   320→   320→bool     g_wifiConnected     = false;
+   321→   321→uint32_t g_wifiReconnects    = 0;
+   322→   322→uint32_t g_lastWifiCheck     = 0;
+   323→   323→bool     g_wifiMelodyPlayed  = false;
+   324→   324→bool     g_wifiWasConnected  = false;
+   325→   325→
+   326→   326→// =====================================================================
+   327→   327→//  BUTTON STATE
+   328→   328→// =====================================================================
+   329→   329→uint8_t  g_buttonState       = HIGH;
+   330→   330→uint8_t  g_lastButtonState   = HIGH;
+   331→   331→uint32_t g_buttonDownMs      = 0;
+   332→   332→bool     g_longPressFired    = false;
+   333→   333→
+   334→   334→// =====================================================================
+   335→   335→//  ANIMATION STATE
+   336→   336→// =====================================================================
+   337→   337→uint32_t g_animFrame         = 0;
+   338→   338→uint8_t  g_autoCycleIdx      = 1;                  // start at animation 1
+   339→   339→uint32_t g_autoCycleLastSwap = 0;
+   340→   340→
+   341→   341→// Serial output cadence
+   342→   342→uint32_t g_lastPrint         = 0;
+   343→   343→
+   344→   344→// =====================================================================
+   345→   345→//  SECTION 4 : FORWARD DECLARATIONS
+   346→   346→// =====================================================================
+   347→   347→void     setupWiFi();
+   348→   348→void     setupHttpRoutes();
+   349→   349→void     setupOled();
+   350→   350→void     loadR0FromNvs();
+   351→   351→void     saveR0ToNvs(float r0);
+   352→   352→
+   353→   353→// DSP pipeline
+   354→   354→float    readMq135AdcOversampled();                // 150x oversampling
+   355→   355→float    interpolateNh3(float ratio);              // Linear interpolation
+   356→   356→void     sampleAndComputeNh3();                    // THE main DSP function
+   357→   357→void     runCalibrationStep();                     // Called per tick during calib
+   358→   358→void     finalizeCalibration();                    // Compute R0 + save to NVS
+   359→   359→
+   360→   360→// DHT11
+   361→   361→void     readDht11();
+   362→   362→
+   363→   363→// HTTP handlers
+   364→   364→void     handleRoot();
+   365→   365→void     handleData();
+   366→   366→void     handleStart();
+   367→   367→void     handleStop();
+   368→   368→void     handleReset();
+   369→   369→void     handleCalibrate();
+   370→   370→void     handleBuzzer();
+   371→   371→void     handleOled();
+   372→   372→void     buildJson(String &out);
+   373→   373→
+   374→   374→// Buzzer subsystem
+   375→   375→void     setBuzzerTone(uint32_t freq, uint8_t duty);
+   376→   376→void     buzzerOff();
+   377→   377→void     playNote(uint32_t freq, uint32_t durationMs, uint8_t duty = 128);
+   378→   378→void     noteGap(uint32_t gapMs = 30);
+   379→   379→void     playBuzzerMode(uint8_t mode);
+   380→   380→
+   381→   381→// OLED subsystem
+   382→   382→void     drawWarmupProgress(uint32_t elapsedMs, uint32_t totalMs, const char *label);
+   383→   383→void     drawBrandingFooter();
+   384→   384→void     drawOled();
+   385→   385→void     oledDrawData();
+   386→   386→void     oledDrawBall();
+   387→   387→void     oledDrawScroll();
+   388→   388→void     oledDrawHeart();
+   389→   389→void     oledDrawWave();
+   390→   390→void     oledDrawMatrixRain();
+   391→   391→void     oledDrawSpectrum();
+   392→   392→void     oledDrawParticleField();
+   393→   393→void     oledDrawClock();
+   394→   394→void     oledDrawFace();
+   395→   395→void     oledDrawAutoCycle();
+   396→   396→
+   397→   397→// Helpers
+   398→   398→void     handleButton();
+   399→   399→void     checkMilestoneBeeps();
+   400→   400→void     emitSerialState();
+   401→   401→void     refreshWifiStats();
+   402→   402→float    safeDiv(float a, float b);
+   403→   403→float    safePct(float delta, float base);
+   404→   404→String   f4(float v);                              // 4 decimal places
+   405→   405→String   f3(float v);                              // 3 decimal places
+   406→   406→String   f2(float v);                              // 2 decimal places
+   407→   407→String   formatTimeMMSS(uint32_t seconds);
+   408→   408→
+   409→   409→// =====================================================================
+   410→   410→//  SECTION 5 : BUZZER / SOUND PRIMITIVES
+   411→   411→//    Low-level PWM helper functions to drive the passive buzzer.
+   412→   412→// =====================================================================
+   413→   413→
+   414→   414→// Set a continuous tone on the buzzer at given frequency/duty.
+   415→   415→void setBuzzerTone(uint32_t freq, uint8_t duty) {
+   416→   416→  if (freq == 0) {
+   417→   417→    ledcWriteTone(BUZZER_LEDC_CHAN, 0);
+   418→   418→    return;
+   419→   419→  }
+   420→   420→  // ledcWriteTone uses the channel we attach in setup()
+   421→   421→  ledcWriteTone(BUZZER_LEDC_CHAN, freq);
+   422→   422→  // Duty is set implicitly via ledcWriteTone to 50%; we can adjust afterwards
+   423→   423→  ledcWrite(BUZZER_LEDC_CHAN, duty);
+   424→   424→}
+   425→   425→
+   426→   426→void buzzerOff() {
+   427→   427→  ledcWriteTone(BUZZER_LEDC_CHAN, 0);
+   428→   428→}
+   429→   429→
+   430→   430→// Convenience: play a single note for a duration (blocking).
+   431→   431→void playNote(uint32_t freq, uint32_t durationMs, uint8_t duty) {
+   432→   432→  setBuzzerTone(freq, duty);
+   433→   433→  delay(durationMs);
+   434→   434→  buzzerOff();
+   435→   435→}
+   436→   436→
+   437→   437→// Brief pause between notes — keeps melodies articulate.
+   438→   438→void noteGap(uint32_t gapMs) {
+   439→   439→  buzzerOff();
+   440→   440→  delay(gapMs);
+   441→   441→}
+   442→   442→
+   443→   443→// =====================================================================
+   444→   444→//  SECTION 6 : BUZZER SOUND MODES (0..15)
+   445→   445→//    Each mode is a self-contained function. Many block (use delay)
+   446→   446→//    because they are short effects. The HTTP handler runs in a
+   447→   447→//    separate task context so a brief block is acceptable.
+   448→   448→// =====================================================================
+   449→   449→
+   450→   450→// Mode 0 — Silence / Stop
+   451→   451→void buzzer_mode0_silence() {
+   452→   452→  buzzerOff();
+   453→   453→}
+   454→   454→
+   455→   455→// Mode 1 — Single short beep (acknowledgement)
+   456→   456→void buzzer_mode1_beep() {
+   457→   457→  playNote(2000, 80);
+   458→   458→}
+   459→   459→
+   460→   460→// Mode 2 — Double beep (success)
+   461→   461→void buzzer_mode2_double() {
+   462→   462→  playNote(2200, 80);
+   463→   463→  noteGap(60);
+   464→   464→  playNote(2400, 80);
+   465→   465→}
+   466→   466→
+   467→   467→// Mode 3 — Triple beep (attention)
+   468→   468→void buzzer_mode3_triple() {
+   469→   469→  playNote(1800, 70);
+   470→   470→  noteGap(50);
+   471→   471→  playNote(2000, 70);
+   472→   472→  noteGap(50);
+   473→   473→  playNote(2200, 90);
+   474→   474→}
+   475→   475→
+   476→   476→// Mode 4 — Long beep (warning)
+   477→   477→void buzzer_mode4_long() {
+   478→   478→  playNote(1500, 600);
+   479→   479→}
+   480→   480→
+   481→   481→// Mode 5 — Ascending arpeggio (C-E-G-C)
+   482→   482→void buzzer_mode5_ascending() {
+   483→   483→  uint32_t notes[] = { 523, 659, 784, 1047 };
+   484→   484→  for (int i = 0; i < 4; i++) {
+   485→   485→    playNote(notes[i], 130);
+   486→   486→    noteGap(40);
+   487→   487→  }
+   488→   488→}
+   489→   489→
+   490→   490→// Mode 6 — Descending arpeggio (C-G-E-C)
+   491→   491→void buzzer_mode6_descending() {
+   492→   492→  uint32_t notes[] = { 1047, 784, 659, 523 };
+   493→   493→  for (int i = 0; i < 4; i++) {
+   494→   494→    playNote(notes[i], 130);
+   495→   495→    noteGap(40);
+   496→   496→  }
+   497→   497→}
+   498→   498→
+   499→   499→// Mode 7 — Siren (alternating high/low, 3 cycles)
+   500→   500→void buzzer_mode7_siren() {
+   501→   501→  for (int i = 0; i < 3; i++) {
+   502→   502→    setBuzzerTone(800, 128);  delay(250);
+   503→   503→    setBuzzerTone(1600, 128); delay(250);
+   504→   504→  }
+   505→   505→  buzzerOff();
+   506→   506→}
+   507→   507→
+   508→   508→// Mode 8 — Birthday melody (Happy Birthday opening)
+   509→   509→void buzzer_mode8_melody() {
+   510→   510→  // G G A G C B  — simplified Happy Birthday phrase
+   511→   511→  uint32_t notes[] = { 784, 784, 880, 784, 1047, 988 };
+   512→   512→  uint32_t durs[]  = { 200, 200, 400, 400, 400, 800 };
+   513→   513→  for (int i = 0; i < 6; i++) {
+   514→   514→    playNote(notes[i], durs[i]);
+   515→   515→    noteGap(50);
+   516→   516→  }
+   517→   517→}
+   518→   518→
+   519→   519→// Mode 9 — Imperial March (Darth Vader theme, opening motif)
+   520→   520→void buzzer_mode9_startup() {
+   521→   521→  // G G G Eb(F#) Bb F# G G G Eb(F#) Bb F#  (simplified)
+   522→   522→  uint32_t notes[] = { 784, 784, 784, 740, 932, 740, 784, 784, 784, 740, 932, 740 };
+   523→   523→  uint32_t durs[]  = { 350, 350, 280, 600, 600, 600, 350, 350, 280, 600, 600, 600 };
+   524→   524→  for (int i = 0; i < 12; i++) {
+   525→   525→    playNote(notes[i], durs[i]);
+   526→   526→    noteGap(40);
+   527→   527→  }
+   528→   528→}
+   529→   529→
+   530→   530→// Mode 10 — Error / buzzer harsh (3 short low tones)
+   531→   531→void buzzer_mode10_error() {
+   532→   532→  for (int i = 0; i < 3; i++) {
+   533→   533→    playNote(300, 200);
+   534→   534→    noteGap(80);
+   535→   535→  }
+   536→   536→}
+   537→   537→
+   538→   538→// Mode 11 — Drone Startup (exponential 200Hz → 1200Hz sweep, 2 seconds)
+   539→   539→void buzzer_mode11_droneStartup() {
+   540→   540→  uint32_t steps = 80;
+   541→   541→  for (uint32_t i = 0; i < steps; i++) {
+   542→   542→    // Exponential curve gives a "rising engine" feel
+   543→   543→    float t = (float)i / (float)(steps - 1);
+   544→   544→    float freq = 200.0f * powf(6.0f, t);  // 200 → 1200 Hz
+   545→   545→    setBuzzerTone((uint32_t)freq, 128);
+   546→   546→    delay(25);
+   547→   547→  }
+   548→   548→  buzzerOff();
+   549→   549→}
+   550→   550→
+   551→   551→// Mode 12 — Drone Hover (200Hz carrier + 4Hz amplitude modulation, 3 seconds)
+   552→   552→void buzzer_mode12_droneHover() {
+   553→   553→  uint32_t durationMs = 3000;
+   554→   554→  uint32_t stepMs     = 20;
+   555→   555→  uint32_t steps      = durationMs / stepMs;
+   556→   556→  for (uint32_t i = 0; i < steps; i++) {
+   557→   557→    float t = (float)i / (float)steps;
+   558→   558→    // 4Hz AM: amplitude oscillates 4 times per second
+   559→   559→    float am = 0.5f + 0.5f * sinf(2.0f * M_PI * 4.0f * t);
+   560→   560→    uint8_t duty = (uint8_t)(40 + am * 180);
+   561→   561→    setBuzzerTone(200, duty);
+   562→   562→    delay(stepMs);
+   563→   563→  }
+   564→   564→  buzzerOff();
+   565→   565→}
+   566→   566→
+   567→   567→// Mode 13 — Sci-Fi Laser (linear 2400Hz → 200Hz descending sweep, 500ms)
+   568→   568→void buzzer_mode13_laser() {
+   569→   569→  uint32_t steps = 50;
+   570→   570→  for (uint32_t i = 0; i < steps; i++) {
+   571→   571→    float t = (float)i / (float)(steps - 1);
+   572→   572→    float freq = 2400.0f - t * 2200.0f;   // 2400 → 200 Hz
+   573→   573→    setBuzzerTone((uint32_t)freq, 128);
+   574→   574→    delay(10);
+   575→   575→  }
+   576→   576→  buzzerOff();
+   577→   577→}
+   578→   578→
+   579→   579→// Mode 14 — R2-D2 Style (8 random beeps 600-2600Hz)
+   580→   580→void buzzer_mode14_r2d2() {
+   581→   581→  randomSeed(micros());
+   582→   582→  for (int i = 0; i < 8; i++) {
+   583→   583→    uint32_t freq = random(600, 2600);
+   584→   584→    uint32_t dur  = random(60, 200);
+   585→   585→    uint8_t  duty = random(80, 200);
+   586→   586→    playNote(freq, dur, duty);
+   587→   587→    noteGap(random(20, 80));
+   588→   588→  }
+   589→   589→}
+   590→   590→
+   591→   591→// Mode 15 — Connection Success (C5-E5-G5 major arpeggio)
+   592→   592→void buzzer_mode15_connection() {
+   593→   593→  uint32_t notes[] = { 523, 659, 784, 1047 };   // C5 E5 G5 C6
+   594→   594→  for (int i = 0; i < 4; i++) {
+   595→   595→    playNote(notes[i], 130);
+   596→   596→    noteGap(40);
+   597→   597→  }
+   598→   598→}
+   599→   599→
+   600→   600→// Dispatch — call the requested buzzer mode.
+   601→   601→void playBuzzerMode(uint8_t mode) {
+   602→   602→  switch (mode) {
+   603→   603→    case 0:  buzzer_mode0_silence();       break;
+   604→   604→    case 1:  buzzer_mode1_beep();          break;
+   605→   605→    case 2:  buzzer_mode2_double();        break;
+   606→   606→    case 3:  buzzer_mode3_triple();        break;
+   607→   607→    case 4:  buzzer_mode4_long();          break;
+   608→   608→    case 5:  buzzer_mode5_ascending();     break;
+   609→   609→    case 6:  buzzer_mode6_descending();    break;
+   610→   610→    case 7:  buzzer_mode7_siren();         break;
+   611→   611→    case 8:  buzzer_mode8_melody();        break;
+   612→   612→    case 9:  buzzer_mode9_startup();       break;
+   613→   613→    case 10: buzzer_mode10_error();        break;
+   614→   614→    case 11: buzzer_mode11_droneStartup(); break;
+   615→   615→    case 12: buzzer_mode12_droneHover();   break;
+   616→   616→    case 13: buzzer_mode13_laser();        break;
+   617→   617→    case 14: buzzer_mode14_r2d2();         break;
+   618→   618→    case 15: buzzer_mode15_connection();   break;
+   619→   619→    default: buzzerOff();                  break;
+   620→   620→  }
+   621→   621→}
+   622→   622→
+   623→   623→// =====================================================================
+   624→   624→//  SECTION 7 : OLED HELPERS
+   625→   625→// =====================================================================
+   626→   626→
+   627→   627→// 30-second warmup / calibration progress bar with NH3-specific label.
+   628→   628→// label is displayed at the top (e.g. "WARMUP" or "CALIBRATE").
+   629→   629→void drawWarmupProgress(uint32_t elapsedMs, uint32_t totalMs, const char *label) {
+   630→   630→  g_oled.clearBuffer();
+   631→   631→  g_oled.setFont(u8g2_font_6x12_tr);
+   632→   632→  g_oled.drawStr(4, 12, "AEROMETER MGA  v5");
+   633→   633→  g_oled.drawStr(4, 28, label);
+   634→   634→
+   635→   635→  // Progress bar
+   636→   636→  uint8_t barX = 4, barY = 38, barW = 120, barH = 12;
+   637→   637→  g_oled.drawFrame(barX, barY, barW, barH);
+   638→   638→  float pct = (float)elapsedMs / (float)totalMs;
+   639→   639→  if (pct > 1.0f) pct = 1.0f;
+   640→   640→  g_oled.drawBox(barX + 1, barY + 1, (uint8_t)((barW - 2) * pct), barH - 2);
+   641→   641→
+   642→   642→  // Percentage text
+   643→   643→  char buf[24];
+   644→   644→  snprintf(buf, sizeof(buf), "%d%%", (int)(pct * 100));
+   645→   645→  g_oled.setFont(u8g2_font_6x12_tr);
+   646→   646→  g_oled.drawStr(barX + barW + 2, barY + barH - 1, buf);
+   647→   647→
+   648→   648→  // Status line
+   649→   649→  uint32_t remaining = (totalMs > elapsedMs) ? (totalMs - elapsedMs) / 1000 : 0;
+   650→   650→  snprintf(buf, sizeof(buf), "NH3 R0 calib: %lus", (unsigned long)remaining);
+   651→   651→  g_oled.drawStr(4, 62, buf);
+   652→   652→
+   653→   653→  g_oled.sendBuffer();
+   654→   654→}
+   655→   655→
+   656→   656→// Footer branding shown on most OLED screens.
+   657→   657→void drawBrandingFooter() {
+   658→   658→  g_oled.setFont(u8g2_font_4x6_tr);
+   659→   659→  g_oled.drawStr(0, OLED_HEIGHT - 1, "AEROMETER MGA v5 - NH3 DSP - ECOFLAR");
+   660→   660→}
+   661→   661→
+   662→   662→// =====================================================================
+   663→   663→//  SECTION 8 : OLED ANIMATION MODES (0..9 + 10=auto-cycle)
+   664→   664→//    Mode 0 shows live NH3 data (NH3-only single-gas display).
+   665→   665→//    All modes are NH3-only — NO CO2/CO/Alcohol shown on OLED.
+   666→   666→// =====================================================================
+   667→   667→
+   668→   668→// ---- Mode 0 : Data screen (NH3 large + Temp/Humi/WiFi/Timer) ----
+   669→   669→//    Layout (128x64):
+   670→   670→//      Row 1: "NH3" label + large value (right-aligned)
+   671→   671→//      Row 2: Temperature + Humidity
+   672→   672→//      Row 3: WiFi status + RSSI
+   673→   673→//      Row 4: Measurement timer
+   674→   674→//      Row 5: Branding footer
+   675→   675→void oledDrawData() {
+   676→   676→  g_oled.clearBuffer();
+   677→   677→
+   678→   678→  // === Row 1: NH3 label + large value ===
+   679→   679→  g_oled.setFont(u8g2_font_6x12_tr);
+   680→   680→  g_oled.drawStr(0, 10, "NH3 ppm:");
+   681→   681→
+   682→   682→  // Large 4-decimal value, right-aligned
+   683→   683→  char buf[20];
+   684→   684→  snprintf(buf, sizeof(buf), "%.4f", g_nh3_final);
+   685→   685→  g_oled.setFont(u8g2_font_10x20_tn);   // large numeric font
+   686→   686→  int16_t w = g_oled.getStrWidth(buf);
+   687→   687→  g_oled.drawStr(OLED_WIDTH - w - 1, 22, buf);
+   688→   688→
+   689→   689→  // === Row 2: Temperature + Humidity ===
+   690→   690→  g_oled.setFont(u8g2_font_6x12_tr);
+   691→   691→  snprintf(buf, sizeof(buf), "T:%.1fC  H:%.1f%%", g_dhtTempC, g_dhtHumi);
+   692→   692→  g_oled.drawStr(0, 38, buf);
+   693→   693→
+   694→   694→  // === Row 3: WiFi status + RSSI ===
+   695→   695→  if (g_wifiConnected) {
+   696→   696→    snprintf(buf, sizeof(buf), "WiFi:%ddBm %s",
+   697→   697→             (int)g_wifiRssi, g_wifiIp.c_str());
+   698→   698→  } else {
+   699→   699→    snprintf(buf, sizeof(buf), "WiFi:OFFLINE");
+   700→   700→  }
+   701→   701→  g_oled.drawStr(0, 50, buf);
+   702→   702→
+   703→   703→  // === Row 4: Measurement timer ===
+   704→   704→  uint32_t elapsed = g_measureActive ? (millis() - g_measureStartMs) / 1000 : 0;
+   705→   705→  snprintf(buf, sizeof(buf), "TIMER:%s / %us",
+   706→   706→           formatTimeMMSS(elapsed).c_str(),
+   707→   707→           (unsigned)g_measureDuration);
+   708→   708→  g_oled.drawStr(0, 62, buf);
+   709→   709→
+   710→   710→  g_oled.sendBuffer();
+   711→   711→}
+   712→   712→
+   713→   713→// ---- Mode 1 : Bouncing Ball (NH3-driven) ----
+   714→   714→//    Ball Y-position bounces with sine; radius scales with NH3 value.
+   715→   715→void oledDrawBall() {
+   716→   716→  g_oled.clearBuffer();
+   717→   717→  float t = (float)g_animFrame * 0.08f;
+   718→   718→  int16_t cx = OLED_WIDTH / 2 + (int16_t)(sinf(t) * 30.0f);
+   719→   719→  int16_t cy = OLED_HEIGHT / 2 + (int16_t)(cosf(t * 1.3f) * 12.0f);
+   720→   720→
+   721→   721→  // Ball radius grows with NH3 (0.1 ppm → r=4, 25 ppm → r=18)
+   722→   722→  float nh3Clamped = constrain(g_nh3_final, 0.1f, 100.0f);
+   723→   723→  uint8_t r = 4 + (uint8_t)(nh3Clamped * 0.7f);
+   724→   724→  if (r > 22) r = 22;
+   725→   725→
+   726→   726→  g_oled.drawDisc(cx, cy, r);
+   727→   727→  g_oled.drawCircle(cx, cy, r + 3);
+   728→   728→
+   729→   729→  // Numeric readout
+   730→   730→  char buf[20];
+   731→   731→  snprintf(buf, sizeof(buf), "NH3 %.3f", g_nh3_final);
+   732→   732→  g_oled.setFont(u8g2_font_6x12_tr);
+   733→   733→  g_oled.drawStr(0, 10, buf);
+   734→   734→
+   735→   735→  drawBrandingFooter();
+   736→   736→  g_oled.sendBuffer();
+   737→   737→}
+   738→   738→
+   739→   739→// ---- Mode 2 : Scrolling Marquee (NH3 value scrolls across screen) ----
+   740→   740→void oledDrawScroll() {
+   741→   741→  g_oled.clearBuffer();
+   742→   742→  char buf[40];
+   743→   743→  snprintf(buf, sizeof(buf), "  NH3 = %.4f ppm   T=%.1fC  H=%.1f%%  ",
+   744→   744→           g_nh3_final, g_dhtTempC, g_dhtHumi);
+   745→   745→
+   746→   746→  g_oled.setFont(u8g2_font_6x12_tr);
+   747→   747→  int16_t strW = g_oled.getStrWidth(buf);
+   748→   748→  int16_t offset = (int16_t)((g_animFrame * 2) % (strW + OLED_WIDTH));
+   749→   749→  int16_t x = OLED_WIDTH - offset;
+   750→   750→  g_oled.drawStr(x, 32, buf);
+   751→   751→  if (x + strW > OLED_WIDTH) {
+   752→   752→    // Wrap-around for seamless scroll
+   753→   753→    g_oled.drawStr(x + strW, 32, buf);
+   754→   754→  }
+   755→   755→
+   756→   756→  drawBrandingFooter();
+   757→   757→  g_oled.sendBuffer();
+   758→   758→}
+   759→   759→
+   760→   760→// ---- Mode 3 : Heartbeat (pulsing heart, rate scales with NH3) ----
+   761→   761→void oledDrawHeart() {
+   762→   762→  g_oled.clearBuffer();
+   763→   763→  // Pulse rate: faster when NH3 higher (simulating "stress" response)
+   764→   764→  float rate = 0.05f + g_nh3_final * 0.01f;
+   765→   765→  float pulse = sinf((float)g_animFrame * rate);
+   766→   766→  uint8_t size = (pulse > 0) ? 12 : 9;
+   767→   767→
+   768→   768→  // Draw heart shape (two circles + triangle) centered on screen
+   769→   769→  int16_t cx = OLED_WIDTH / 2;
+   770→   770→  int16_t cy = OLED_HEIGHT / 2 - 4;
+   771→   771→  g_oled.drawDisc(cx - 5, cy - 2, size / 2);
+   772→   772→  g_oled.drawDisc(cx + 5, cy - 2, size / 2);
+   773→   773→  g_oled.drawTriangle(cx - 11, cy, cx + 11, cy, cx, cy + 14);
+   774→   774→
+   775→   775→  // Numeric readout
+   776→   776→  char buf[20];
+   777→   777→  snprintf(buf, sizeof(buf), "NH3 %.3f", g_nh3_final);
+   778→   778→  g_oled.setFont(u8g2_font_6x12_tr);
+   779→   779→  g_oled.drawStr(0, 10, buf);
+   780→   780→
+   781→   781→  drawBrandingFooter();
+   782→   782→  g_oled.sendBuffer();
+   783→   783→}
+   784→   784→
+   785→   785→// ---- Mode 4 : Wave / Sine (rolling sine wave, amplitude scales with NH3) ----
+   786→   786→void oledDrawWave() {
+   787→   787→  g_oled.clearBuffer();
+   788→   788→  float amp = constrain(g_nh3_final * 0.6f, 4.0f, 22.0f);
+   789→   789→  float freq = 0.15f;
+   790→   790→  float phase = (float)g_animFrame * 0.12f;
+   791→   791→
+   792→   792→  for (int16_t x = 0; x < OLED_WIDTH; x++) {
+   793→   793→    int16_t y = OLED_HEIGHT / 2 + (int16_t)(sinf((float)x * freq + phase) * amp);
+   794→   794→    g_oled.drawPixel(x, y);
+   795→   795→    // Draw a second wave 90° out of phase for depth
+   796→   796→    int16_t y2 = OLED_HEIGHT / 2 + (int16_t)(sinf((float)x * freq + phase + 1.57f) * amp * 0.5f);
+   797→   797→    g_oled.drawPixel(x, y2);
+   798→   798→  }
+   799→   799→
+   800→   800→  char buf[20];
+   801→   801→  snprintf(buf, sizeof(buf), "NH3 %.3f", g_nh3_final);
+   802→   802→  g_oled.setFont(u8g2_font_6x12_tr);
+   803→   803→  g_oled.drawStr(0, 10, buf);
+   804→   804→
+   805→   805→  drawBrandingFooter();
+   806→   806→  g_oled.sendBuffer();
+   807→   807→}
+   808→   808→
+   809→   809→// ---- Mode 5 : Matrix Rain (falling characters, NH3 controls intensity) ----
+   810→   810→void oledDrawMatrixRain() {
+   811→   811→  // Use persistent state via static arrays
+   812→   812→  static int8_t  dropY[OLED_WIDTH / 4];
+   813→   813→  static uint8_t dropChar[OLED_WIDTH / 4];
+   814→   814→  static bool    inited = false;
+   815→   815→  if (!inited) {
+   816→   816→    for (int i = 0; i < OLED_WIDTH / 4; i++) {
+   817→   817→      dropY[i] = -random(0, 30);
+   818→   818→      dropChar[i] = random(33, 90);
+   819→   819→    }
+   820→   820→    inited = true;
+   821→   821→  }
+   822→   822→
+   823→   823→  g_oled.clearBuffer();
+   824→   824→  g_oled.setFont(u8g2_font_4x6_tr);
+   825→   825→
+   826→   826→  // Drop speed scales mildly with NH3
+   827→   827→  float speed = 0.5f + g_nh3_final * 0.05f;
+   828→   828→  if (speed > 3.0f) speed = 3.0f;
+   829→   829→
+   830→   830→  for (int i = 0; i < OLED_WIDTH / 4; i++) {
+   831→   831→    int16_t x = i * 4;
+   832→   832→    int16_t y = dropY[i];
+   833→   833→    if (y >= 0 && y < OLED_HEIGHT) {
+   834→   834→      char c[2] = { (char)dropChar[i], 0 };
+   835→   835→      g_oled.drawStr(x, y, c);
+   836→   836→    }
+   837→   837→    dropY[i] += (int8_t)speed;
+   838→   838→    if (dropY[i] > OLED_HEIGHT) {
+   839→   839→      dropY[i] = -random(0, 20);
+   840→   840→      dropChar[i] = random(33, 90);
+   841→   841→    }
+   842→   842→  }
+   843→   843→
+   844→   844→  // NH3 readout overlay (top-left, white block)
+   845→   845→  char buf[20];
+   846→   846→  snprintf(buf, sizeof(buf), "NH3:%.2f", g_nh3_final);
+   847→   847→  g_oled.setFont(u8g2_font_6x12_tr);
+   848→   848→  g_oled.drawBox(0, 0, 60, 12);
+   849→   849→  g_oled.setColorIndex(0);
+   850→   850→  g_oled.drawStr(2, 10, buf);
+   851→   851→  g_oled.setColorIndex(1);
+   852→   852→
+   853→   853→  g_oled.sendBuffer();
+   854→   854→}
+   855→   855→
+   856→   856→// ---- Mode 6 : Spectrum Analyzer (single NH3 bar, full-width) ----
+   857→   857→//    v5: NH3-only — single large bar (was 4 bars in v4).
+   858→   858→void oledDrawSpectrum() {
+   859→   859→  g_oled.clearBuffer();
+   860→   860→
+   861→   861→  // Bar height scales logarithmically with NH3 (0.1 → 100 ppm)
+   862→   862→  float logVal = log10f(constrain(g_nh3_final, 0.1f, 100.0f) + 0.001f);
+   863→   863→  // Map log10(0.1) = -1 to log10(100) = 2 → bar height 0..56
+   864→   864→  float pct = (logVal + 1.0f) / 3.0f;
+   865→   865→  if (pct < 0.0f) pct = 0.0f;
+   866→   866→  if (pct > 1.0f) pct = 1.0f;
+   867→   867→  uint8_t barH = (uint8_t)(pct * (OLED_HEIGHT - 18));
+   868→   868→
+   869→   869→  // Bar background
+   870→   870→  g_oled.drawFrame(20, 4, 30, OLED_HEIGHT - 18);
+   871→   871→
+   872→   872→  // Bar fill (from bottom up)
+   873→   873→  g_oled.drawBox(21, 4 + (OLED_HEIGHT - 18 - barH), 28, barH);
+   874→   874→
+   875→   875→  // Tick marks on side (0, 1, 5, 10, 25, 50, 100 ppm)
+   876→   876→  g_oled.setFont(u8g2_font_4x6_tr);
+   877→   877→  const char *ticks[] = { "100", "50", "25", "10", "5", "1", ".1" };
+   878→   878→  for (int i = 0; i < 7; i++) {
+   879→   879→    int16_t y = 4 + i * ((OLED_HEIGHT - 18) / 6);
+   880→   880→    g_oled.drawPixel(18, y);
+   881→   881→    g_oled.drawStr(0, y + 3, ticks[i]);
+   882→   882→  }
+   883→   883→
+   884→   884→  // Numeric readout (right of bar)
+   885→   885→  char buf[20];
+   886→   886→  snprintf(buf, sizeof(buf), "NH3");
+   887→   887→  g_oled.setFont(u8g2_font_6x12_tr);
+   888→   888→  g_oled.drawStr(60, 14, buf);
+   889→   889→  snprintf(buf, sizeof(buf), "%.4f", g_nh3_final);
+   890→   890→  g_oled.drawStr(60, 30, buf);
+   891→   891→  snprintf(buf, sizeof(buf), "ppm");
+   892→   892→  g_oled.drawStr(60, 44, buf);
+   893→   893→
+   894→   894→  drawBrandingFooter();
+   895→   895→  g_oled.sendBuffer();
+   896→   896→}
+   897→   897→
+   898→   898→// ---- Mode 7 : Particle Field (drifting particles, count scales with NH3) ----
+   899→   899→void oledDrawParticleField() {
+   900→   900→  static int8_t  px[36], py[36];
+   901→   901→  static int8_t  pvx[36], pvy[36];
+   902→   902→  static bool    inited = false;
+   903→   903→  if (!inited) {
+   904→   904→    randomSeed(micros());
+   905→   905→    for (int i = 0; i < 36; i++) {
+   906→   906→      px[i]  = random(0, OLED_WIDTH);
+   907→   907→      py[i]  = random(0, OLED_HEIGHT);
+   908→   908→      pvx[i] = random(-1, 2);
+   909→   909→      pvy[i] = random(-1, 2);
+   910→   910→    }
+   911→   911→    inited = true;
+   912→   912→  }
+   913→   913→
+   914→   914→  g_oled.clearBuffer();
+   915→   915→
+   916→   916→  // Number of active particles scales with NH3 (0.1 ppm → 4, 25 ppm → 36)
+   917→   917→  float nh3Clamped = constrain(g_nh3_final, 0.1f, 25.0f);
+   918→   918→  int activeCount = 4 + (int)(nh3Clamped * 1.28f);
+   919→   919→  if (activeCount > 36) activeCount = 36;
+   920→   920→
+   921→   921→  for (int i = 0; i < activeCount; i++) {
+   922→   922→    px[i] += pvx[i];
+   923→   923→    py[i] += pvy[i];
+   924→   924→    // Wrap-around at screen edges
+   925→   925→    if (px[i] < 0) px[i] = OLED_WIDTH - 1;
+   926→   926→    if (px[i] >= OLED_WIDTH) px[i] = 0;
+   927→   927→    if (py[i] < 0) py[i] = OLED_HEIGHT - 1;
+   928→   928→    if (py[i] >= OLED_HEIGHT) py[i] = 0;
+   929→   929→    g_oled.drawPixel(px[i], py[i]);
+   930→   930→    // Larger particles for higher NH3
+   931→   931→    if (i % 4 == 0) g_oled.drawPixel(px[i] + 1, py[i]);
+   932→   932→  }
+   933→   933→
+   934→   934→  char buf[20];
+   935→   935→  snprintf(buf, sizeof(buf), "NH3 %.3f", g_nh3_final);
+   936→   936→  g_oled.setFont(u8g2_font_6x12_tr);
+   937→   937→  g_oled.drawStr(0, 10, buf);
+   938→   938→
+   939→   939→  drawBrandingFooter();
+   940→   940→  g_oled.sendBuffer();
+   941→   941→}
+   942→   942→
+   943→   943→// ---- Mode 8 : Digital Clock (large uptime + NH3 corner readout) ----
+   944→   944→void oledDrawClock() {
+   945→   945→  g_oled.clearBuffer();
+   946→   946→
+   947→   947→  uint32_t uptime = millis() / 1000;
+   948→   948→  uint32_t hh = uptime / 3600;
+   949→   949→  uint32_t mm = (uptime % 3600) / 60;
+   950→   950→  uint32_t ss = uptime % 60;
+   951→   951→
+   952→   952→  // Large HH:MM:SS centered
+   953→   953→  char buf[16];
+   954→   954→  snprintf(buf, sizeof(buf), "%02u:%02u:%02u",
+   955→   955→           (unsigned)hh, (unsigned)mm, (unsigned)ss);
+   956→   956→  g_oled.setFont(u8g2_font_fub17_tn);
+   957→   957→  int16_t w = g_oled.getStrWidth(buf);
+   958→   958→  g_oled.drawStr((OLED_WIDTH - w) / 2, 36, buf);
+   959→   959→
+   960→   960→  // Uptime label
+   961→   961→  g_oled.setFont(u8g2_font_4x6_tr);
+   962→   962→  g_oled.drawStr((OLED_WIDTH - 36) / 2, 46, "UPTIME");
+   963→   963→
+   964→   964→  // NH3 readout in corner
+   965→   965→  g_oled.setFont(u8g2_font_6x12_tr);
+   966→   966→  snprintf(buf, sizeof(buf), "NH3 %.3f", g_nh3_final);
+   967→   967→  g_oled.drawStr(0, 10, buf);
+   968→   968→
+   969→   969→  // Temp/Humi in other corner
+   970→   970→  snprintf(buf, sizeof(buf), "%.0fC %.0f%%", g_dhtTempC, g_dhtHumi);
+   971→   971→  int16_t w2 = g_oled.getStrWidth(buf);
+   972→   972→  g_oled.drawStr(OLED_WIDTH - w2 - 1, 10, buf);
+   973→   973→
+   974→   974→  drawBrandingFooter();
+   975→   975→  g_oled.sendBuffer();
+   976→   976→}
+   977→   977→
+   978→   978→// ---- Mode 9 : Face / Eyes (two eyes with random gaze + blink) ----
+   979→   979→void oledDrawFace() {
+   980→   980→  g_oled.clearBuffer();
+   981→   981→
+   982→   982→  // Blink every ~3 seconds for 150ms
+   983→   983→  bool blinking = ((g_animFrame % 60) < 3);
+   984→   984→
+   985→   985→  // Eye positions (centers)
+   986→   986→  int16_t lex = 32, rex = 96, ey = 22;
+   987→   987→  uint8_t eyeW = 18, eyeH = 14;
+   988→   988→
+   989→   989→  // Eye outline
+   990→   990→  g_oled.drawEllipse(lex, ey, eyeW, eyeH);
+   991→   991→  g_oled.drawEllipse(rex, ey, eyeW, eyeH);
+   992→   992→
+   993→   993→  if (blinking) {
+   994→   994→    // Closed eyes — draw line
+   995→   995→    g_oled.drawLine(lex - eyeW, ey, lex + eyeW, ey);
+   996→   996→    g_oled.drawLine(rex - eyeW, ey, rex + eyeW, ey);
+   997→   997→  } else {
+   998→   998→    // Pupil gaze — random every ~30 frames, drifts based on NH3
+   999→   999→    static int8_t gx = 0, gy = 0;
+  1000→  1000→    if (g_animFrame % 30 == 0) {
+  1001→  1001→      gx = random(-3, 4);
+  1002→  1002→      gy = random(-2, 3);
+  1003→  1003→    }
+  1004→  1004→    g_oled.drawDisc(lex + gx, ey + gy, 3);
+  1005→  1005→    g_oled.drawDisc(rex + gx, ey + gy, 3);
+  1006→  1006→  }
+  1007→  1007→
+  1008→  1008→  // Mouth — smile arc (curves up when NH3 low, down when high)
+  1009→  1009→  // U8g2 drawArc(x, y, rad, start, end) iterates start..end (mod 256):
+  1010→  1010→  //   0=right, 64=top, 128=left, 192=bottom (CCW in math / CW on screen)
+  1011→  1011→  int16_t mx = OLED_WIDTH / 2;
+  1012→  1012→  int16_t my = 48;
+  1013→  1013→  uint8_t smileR = 12;
+  1014→  1014→  if (g_nh3_final < 5.0f) {
+  1015→  1015→    // Smile (bottom-half arc ⌣): from left=128 through bottom=192 to right=0
+  1016→  1016→    g_oled.drawArc(mx, my, smileR, 128, 0);
+  1017→  1017→  } else if (g_nh3_final < 15.0f) {
+  1018→  1018→    // Neutral — horizontal line
+  1019→  1019→    g_oled.drawLine(mx - smileR, my, mx + smileR, my);
+  1020→  1020→  } else {
+  1021→  1021→    // Frown (top-half arc ⌢): from right=0 through top=64 to left=128
+  1022→  1022→    g_oled.drawArc(mx, my, smileR, 0, 128);
+  1023→  1023→  }
+  1024→  1024→
+  1025→  1025→  // NH3 readout
+  1026→  1026→  char buf[20];
+  1027→  1027→  snprintf(buf, sizeof(buf), "NH3 %.3f", g_nh3_final);
+  1028→  1028→  g_oled.setFont(u8g2_font_6x12_tr);
+  1029→  1029→  g_oled.drawStr(0, 62, buf);
+  1030→  1030→
+  1031→  1031→  g_oled.sendBuffer();
+  1032→  1032→}
+  1033→  1033→
+  1034→  1034→// ---- Mode 10 : Auto-Cycle (swaps through modes 1..9 every 5 seconds) ----
+  1035→  1035→void oledDrawAutoCycle() {
+  1036→  1036→  uint32_t now = millis();
+  1037→  1037→  if (now - g_autoCycleLastSwap > AUTOCYCLE_INTERVAL_MS) {
+  1038→  1038→    g_autoCycleLastSwap = now;
+  1039→  1039→    g_autoCycleIdx++;
+  1040→  1040→    if (g_autoCycleIdx > 9) g_autoCycleIdx = 1;
+  1041→  1041→  }
+  1042→  1042→  switch (g_autoCycleIdx) {
+  1043→  1043→    case 1: oledDrawBall();           break;
+  1044→  1044→    case 2: oledDrawScroll();         break;
+  1045→  1045→    case 3: oledDrawHeart();          break;
+  1046→  1046→    case 4: oledDrawWave();           break;
+  1047→  1047→    case 5: oledDrawMatrixRain();     break;
+  1048→  1048→    case 6: oledDrawSpectrum();       break;
+  1049→  1049→    case 7: oledDrawParticleField();  break;
+  1050→  1050→    case 8: oledDrawClock();          break;
+  1051→  1051→    case 9: oledDrawFace();           break;
+  1052→  1052→    default: oledDrawData();          break;
+  1053→  1053→  }
+  1054→  1054→}
+  1055→  1055→
+  1056→  1056→// Dispatch — call the currently-selected OLED animation.
+  1057→  1057→void drawOled() {
+  1058→  1058→  switch (g_oledMode) {
+  1059→  1059→    case 0:  oledDrawData();          break;
+  1060→  1060→    case 1:  oledDrawBall();          break;
+  1061→  1061→    case 2:  oledDrawScroll();        break;
+  1062→  1062→    case 3:  oledDrawHeart();         break;
+  1063→  1063→    case 4:  oledDrawWave();          break;
+  1064→  1064→    case 5:  oledDrawMatrixRain();    break;
+  1065→  1065→    case 6:  oledDrawSpectrum();      break;
+  1066→  1066→    case 7:  oledDrawParticleField(); break;
+  1067→  1067→    case 8:  oledDrawClock();         break;
+  1068→  1068→    case 9:  oledDrawFace();          break;
+  1069→  1069→    case 10: oledDrawAutoCycle();     break;
+  1070→  1070→    default: oledDrawData();          break;
+  1071→  1071→  }
+  1072→  1072→}
+  1073→  1073→
+  1074→  1074→// =====================================================================
+  1075→  1075→//  SECTION 9 : SENSOR DSP PIPELINE  (NH3-Only, Triple-Smoothing)
+  1076→  1076→//
+  1077→  1077→//  Pipeline overview (runs every 500ms, ALL stages in sampleAndComputeNh3):
+  1078→  1078→//
+  1079→  1079→//    [1] OVERSAMPLING
+  1080→  1080→//        Sample MQ-135 ADC 150 times, average to rawAdcAvg (12-bit float).
+  1081→  1081→//        ESP32 ADC noise is reduced by sqrt(150) ≈ 12.2x.
+  1082→  1082→//
+  1083→  1083→//    [2] EMA STAGE 1 (on ADC value, α=0.15)
+  1084→  1084→//        emaAdc = 0.15*rawAdcAvg + 0.85*emaAdc
+  1085→  1085→//        Smooths the ADC reading BEFORE any physics conversion.
+  1086→  1086→//
+  1087→  1087→//    [3] PHYSICS CONVERSION (all in float, no integer rounding)
+  1088→  1088→//        vout  = (emaAdc / 4095.0) * 3.3         // ADC counts → voltage
+  1089→  1089→//        rs    = 10.0 * (5.0 - vout) / vout      // Voltage divider → Rs (kΩ)
+  1090→  1090→//        ratio = rs / g_r0_calibrated             // Rs/R0 (dimensionless)
+  1091→  1091→//
+  1092→  1092→//    [4] LINEAR INTERPOLATION (NH3 calibration table)
+  1093→  1093→//        nh3_raw = interpolateNh3(ratio)
+  1094→  1094→//        Power-law is NOT used — it amplifies noise exponentially.
+  1095→  1095→//
+  1096→  1096→//    [5] TEMPERATURE COMPENSATION (in this SAME function — no race)
+  1097→  1097→//        nh3_compensated = nh3_raw * (1.0 + 0.015 * (tempC - 20.0))
+  1098→  1098→//        Uses cached DHT11 temperature. Done here to prevent race
+  1099→  1099→//        conditions if temperature changes between separate calls.
+  1100→  1100→//
+  1101→  1101→//    [6] EMA STAGE 2 (on PPM, α=0.05)
+  1102→  1102→//        emaPpm = 0.05*nh3_compensated + 0.95*emaPpm
+  1103→  1103→//        Final smoothing — gives gradual changes, NO sawtooth.
+  1104→  1104→//
+  1105→  1105→//  The triple smoothing (oversample + EMA-ADC + EMA-PPM) captures
+  1106→  1106→//  micro-changes (2.10 → 2.15 → 2.22 → 2.28 ppm) without spikes.
+  1107→  1107→// =====================================================================
+  1108→  1108→
+  1109→  1109→// ---- Helper: Read MQ-135 ADC with 150x oversampling ----
+  1110→  1110→//  Returns float (12-bit ADC value, 0..4095) — averaged over 150 reads.
+  1111→  1111→//  The averaging reduces ESP32 ADC white noise by sqrt(150) ≈ 12.2x.
+  1112→  1112→float readMq135AdcOversampled() {
+  1113→  1113→  uint32_t sum = 0;
+  1114→  1114→  for (int i = 0; i < MQ135_SAMPLE_COUNT; i++) {
+  1115→  1115→    sum += (uint32_t)analogRead(PIN_MQ135);
+  1116→  1116→    delayMicroseconds(MQ135_SAMPLE_DELAY_US);
+  1117→  1117→  }
+  1118→  1118→  return (float)sum / (float)MQ135_SAMPLE_COUNT;
+  1119→  1119→}
+  1120→  1120→
+  1121→  1121→// ---- Helper: Linear interpolation from NH3 calibration table ----
+  1122→  1122→//  Table is sorted DESCENDING by ratio (clean air has high ratio → low ppm).
+  1123→  1123→//  We find the two bracketing points and linearly interpolate between them.
+  1124→  1124→//  Outside the table range, we clamp to the nearest endpoint.
+  1125→  1125→//
+  1126→  1126→//  Why linear (not power-law)?
+  1127→  1127→//    Power-law:  ppm = a * pow(ratio, b)
+  1128→  1128→//      → Derivative = a*b*pow(ratio, b-1) which amplifies noise at low ratios.
+  1129→  1129→//    Linear:     ppm = p0 + t*(p1-p0)
+  1130→  1130→//      → Constant slope between points — noise passes through unchanged.
+  1131→  1131→float interpolateNh3(float ratio) {
+  1132→  1132→  // Clamp outside the table
+  1133→  1133→  if (ratio >= NH3_CAL_TABLE[0].ratio) {
+  1134→  1134→    return NH3_CAL_TABLE[0].ppm;                  // very clean air (≤ 0.1 ppm)
+  1135→  1135→  }
+  1136→  1136→  if (ratio <= NH3_CAL_TABLE[NH3_CAL_TABLE_SIZE - 1].ratio) {
+  1137→  1137→    return NH3_CAL_TABLE[NH3_CAL_TABLE_SIZE - 1].ppm;  // max range (≥ 100 ppm)
+  1138→  1138→  }
+  1139→  1139→
+  1140→  1140→  // Find the bracketing interval (table is descending in ratio)
+  1141→  1141→  for (int i = 0; i < NH3_CAL_TABLE_SIZE - 1; i++) {
+  1142→  1142→    float r0 = NH3_CAL_TABLE[i].ratio;
+  1143→  1143→    float r1 = NH3_CAL_TABLE[i + 1].ratio;
+  1144→  1144→    if (ratio <= r0 && ratio >= r1) {
+  1145→  1145→      float p0 = NH3_CAL_TABLE[i].ppm;
+  1146→  1146→      float p1 = NH3_CAL_TABLE[i + 1].ppm;
+  1147→  1147→      // Linear interpolation factor
+  1148→  1148→      float t = (ratio - r0) / (r1 - r0);
+  1149→  1149→      return p0 + t * (p1 - p0);
+  1150→  1150→    }
+  1151→  1151→  }
+  1152→  1152→  // Fallback (should never reach here)
+  1153→  1153→  return NH3_CAL_TABLE[NH3_CAL_TABLE_SIZE - 1].ppm;
+  1154→  1154→}
+  1155→  1155→
+  1156→  1156→// =====================================================================
+  1157→  1157→//  THE MAIN DSP FUNCTION — atomic, all 6 stages in one call
+  1158→  1158→//  This prevents race conditions between ADC sampling, temp reading,
+  1159→  1159→//  and gas calculation. Called every 500ms from loop().
+  1160→  1160→// =====================================================================
+  1161→  1161→void sampleAndComputeNh3() {
+  1162→  1162→  // ============================================================
+  1163→  1163→  //  STAGE 1: 150x OVERSAMPLING
+  1164→  1164→  //  Average 150 ADC reads to suppress ESP32 ADC noise.
+  1165→  1165→  //  Result: rawAdcAvg (12-bit float, 0..4095)
+  1166→  1166→  // ============================================================
+  1167→  1167→  float rawAdc = readMq135AdcOversampled();
+  1168→  1168→  g_adc_avg = rawAdc;
+  1169→  1169→
+  1170→  1170→  // ============================================================
+  1171→  1171→  //  STAGE 2: EMA STAGE 1 — on ADC value (α = 0.15)
+  1172→  1172→  //  emaAdc = 0.15 * rawAdc + 0.85 * emaAdc
+  1173→  1173→  //  First-order low-pass filter on the raw ADC reading.
+  1174→  1174→  //  α=0.15 gives a time constant ≈ 6 samples (~3 seconds at 2 Hz).
+  1175→  1175→  // ============================================================
+  1176→  1176→  if (!g_emaInit) {
+  1177→  1177→    // First call — initialize EMA with current reading (no history yet)
+  1178→  1178→    g_emaAdc = rawAdc;
+  1179→  1179→    g_emaPpm = 0.5f;                 // initial PPM guess (clean air baseline)
+  1180→  1180→    g_emaInit = true;
+  1181→  1181→  } else {
+  1182→  1182→    g_emaAdc = MQ135_EMA_ADC_ALPHA * rawAdc
+  1183→  1183→             + (1.0f - MQ135_EMA_ADC_ALPHA) * g_emaAdc;
+  1184→  1184→  }
+  1185→  1185→
+  1186→  1186→  // ============================================================
+  1187→  1187→  //  STAGE 3: PHYSICS CONVERSION (all 32-bit float, NO rounding)
+  1188→  1188→  //
+  1189→  1189→  //  vout  = (emaAdc / 4095.0) * 3.3
+  1190→  1190→  //          ADC count → voltage at ADC pin (ESP32 VREF = 3.3V)
+  1191→  1191→  //
+  1192→  1192→  //  rs    = RL * (VCC - vout) / vout
+  1193→  1193→  //          Standard voltage divider inversion.
+  1194→  1194→  //          RL = 10 kΩ (load resistor)
+  1195→  1195→  //          VCC = 5.0 V (MQ-135 heater supply)
+  1196→  1196→  //
+  1197→  1197→  //  ratio = rs / R0
+  1198→  1198→  //          Rs/R0 dimensionless ratio. R0 is the calibrated clean-air
+  1199→  1199→  //          resistance loaded from NVS (or MQ135_R0_DEFAULT on first boot).
+  1200→  1200→  // ============================================================
+  1201→  1201→  g_vout = (g_emaAdc / MQ135_ADC_MAX) * MQ135_VREF_ADC;
+  1202→  1202→  // Guard against divide-by-zero (open sensor / disconnected)
+  1203→  1203→  if (g_vout < 0.001f) g_vout = 0.001f;
+  1204→  1204→  g_rs   = MQ135_RL * (MQ135_VCC_SENSOR - g_vout) / g_vout;
+  1205→  1205→  g_ratio = g_rs / g_r0_calibrated;
+  1206→  1206→
+  1207→  1207→  // ============================================================
+  1208→  1208→  //  STAGE 4: LINEAR INTERPOLATION from NH3 calibration table
+  1209→  1209→  //  NOT power-law — power-law amplifies noise exponentially.
+  1210→  1210→  //  Linear interp passes noise through unchanged (constant slope).
+  1211→  1211→  // ============================================================
+  1212→  1212→  g_nh3_raw = interpolateNh3(g_ratio);
+  1213→  1213→
+  1214→  1214→  // ============================================================
+  1215→  1215→  //  STAGE 5: DYNAMIC TEMPERATURE COMPENSATION (DHT11)
+  1216→  1216→  //
+  1217→  1217→  //  PPM_Kompensasi = PPM_Raw * (1.0 + 0.015 * (Suhu - 20.0))
+  1218→  1218→  //
+  1219→  1219→  //  • Suhu = current DHT11 temperature (°C, cached in g_dhtTempC)
+  1220→  1220→  //  • 20.0 = reference calibration temperature
+  1221→  1221→  //  • 0.015 = 1.5% per °C compensation coefficient
+  1222→  1222→  //
+  1223→  1223→  //  CRITICAL: This is done in THIS function (not a separate call) to
+  1224→  1224→  //  prevent race conditions if temperature changes between calls.
+  1225→  1225→  //  Both NH3 and temperature are sampled in atomic snapshot.
+  1226→  1226→  // ============================================================
+  1227→  1227→  float tempC = g_dhtTempC;          // cached DHT11 reading
+  1228→  1228→  float compFactor = 1.0f + TEMP_COEFF * (tempC - TEMP_REF_C);
+  1229→  1229→  g_nh3_compensated = g_nh3_raw * compFactor;
+  1230→  1230→
+  1231→  1231→  // ============================================================
+  1232→  1232→  //  STAGE 6: EMA STAGE 2 — on PPM value (α = 0.05)
+  1233→  1233→  //  emaPpm = 0.05 * nh3_compensated + 0.95 * emaPpm
+  1234→  1234→  //  Final-stage smoothing — very slow filter for stable readout.
+  1235→  1235→  //  α=0.05 gives a time constant ≈ 20 samples (~10 seconds at 2 Hz).
+  1236→  1236→  //  This is the second half of "triple smoothing" — combined with
+  1237→  1237→  //  150x oversampling and EMA-ADC, it eliminates sawtooth artifacts.
+  1238→  1238→  // ============================================================
+  1239→  1239→  if (!g_emaInit) {
+  1240→  1240→    // (Already initialized above, but defensive)
+  1241→  1241→    g_emaPpm = g_nh3_compensated;
+  1242→  1242→  } else {
+  1243→  1243→    g_emaPpm = MQ135_EMA_PPM_ALPHA * g_nh3_compensated
+  1244→  1244→             + (1.0f - MQ135_EMA_PPM_ALPHA) * g_emaPpm;
+  1245→  1245→  }
+  1246→  1246→
+  1247→  1247→  // Final reported NH3 value (4 decimal places in JSON output)
+  1248→  1248→  g_nh3_final = g_emaPpm;
+  1249→  1249→
+  1250→  1250→  // ============================================================
+  1251→  1251→  //  CALIBRATION ACCUMULATOR
+  1252→  1252→  //  If we're inside the 30-second warmup / /calibrate cycle,
+  1253→  1253→  //  accumulate Rs samples for the R0 calculation at the end.
+  1254→  1254→  // ============================================================
+  1255→  1255→  if (g_calibrationMode != 0) {
+  1256→  1256→    g_calibRsSum   += g_rs;
+  1257→  1257→    g_calibRsCount += 1;
+  1258→  1258→  }
+  1259→  1259→}
+  1260→  1260→
+  1261→  1261→// =====================================================================
+  1262→  1262→//  CALIBRATION FINALIZATION — compute R0 from accumulated Rs samples
+  1263→  1263→//
+  1264→  1264→//  R0 = mean(Rs_samples) / CAL_CLEAN_AIR_RATIO
+  1265→  1265→//
+  1266→  1266→//  The factor 1.5 represents the assumed Rs/R0 ratio in clean ambient
+  1267→  1267→//  air (per NH3 cal table → 0.5 ppm = midpoint of 0.1-1.0 ppm range).
+  1268→  1268→//  This guarantees the device reads 0.1-1.0 ppm in clean air — NOT 0.
+  1269→  1269→//
+  1270→  1270→//  R0 is then persisted to NVS so it survives reboots.
+  1271→  1271→// =====================================================================
+  1272→  1272→void finalizeCalibration() {
+  1273→  1273→  if (g_calibRsCount == 0) {
+  1274→  1274→    // No samples collected — keep existing R0 (shouldn't happen)
+  1275→  1275→    g_calibrationMode = 0;
+  1276→  1276→    return;
+  1277→  1277→  }
+  1278→  1278→  float meanRs = g_calibRsSum / (float)g_calibRsCount;
+  1279→  1279→  g_r0_calibrated = meanRs / CAL_CLEAN_AIR_RATIO;
+  1280→  1280→
+  1281→  1281→  // Sanity bounds: R0 should be within 1.0 .. 200.0 kΩ for MQ-135
+  1282→  1282→  if (g_r0_calibrated < 1.0f)        g_r0_calibrated = 1.0f;
+  1283→  1283→  if (g_r0_calibrated > 200.0f)      g_r0_calibrated = 200.0f;
+  1284→  1284→
+  1285→  1285→  // Persist to NVS
+  1286→  1286→  saveR0ToNvs(g_r0_calibrated);
+  1287→  1287→
+  1288→  1288→  // Reset EMA pipeline so new R0 takes effect immediately
+  1289→  1289→  g_emaInit = false;
+  1290→  1290→
+  1291→  1291→  Serial.println(F("[CALIB] R0 recalibrated:"));
+  1292→  1292→  Serial.print  (F("  mean Rs    = ")); Serial.println(meanRs, 4);
+  1293→  1293→  Serial.print  (F("  new R0     = ")); Serial.println(g_r0_calibrated, 4);
+  1294→  1294→  Serial.print  (F("  samples    = ")); Serial.println(g_calibRsCount);
+  1295→  1295→
+  1296→  1296→  // Reset accumulator
+  1297→  1297→  g_calibRsSum   = 0.0f;
+  1298→  1298→  g_calibRsCount = 0;
+  1299→  1299→  g_calibrationMode = 0;
+  1300→  1300→  g_warmupDone = true;
+  1301→  1301→
+  1302→  1302→  // Play success melody
+  1303→  1303→  playBuzzerMode(15);
+  1304→  1304→}
+  1305→  1305→
+  1306→  1306→// Per-tick calibration step (called from loop when g_calibrationMode != 0)
+  1307→  1307→void runCalibrationStep() {
+  1308→  1308→  uint32_t elapsed = millis() - g_calibrationStart;
+  1309→  1309→  if (elapsed >= MQ135_WARMUP_MS) {
+  1310→  1310→    finalizeCalibration();
+  1311→  1311→  }
+  1312→  1312→}
+  1313→  1313→
+  1314→  1314→// =====================================================================
+  1315→  1315→//  SECTION 10 : NVS PERSISTENCE for R0
+  1316→  1316→//  R0 is stored in NVS (Preferences namespace "aerometer").
+  1317→  1317→//  Survives reboots — no need to re-calibrate every power-cycle.
+  1318→  1318→// =====================================================================
+  1319→  1319→
+  1320→  1320→void loadR0FromNvs() {
+  1321→  1321→  g_prefs.begin(NVS_NAMESPACE, true);     // read-only
+  1322→  1322→  g_r0_calibrated = g_prefs.getFloat(NVS_KEY_R0, MQ135_R0_DEFAULT);
+  1323→  1323→  g_prefs.end();
+  1324→  1324→
+  1325→  1325→  Serial.print(F("[NVS] Loaded R0 = "));
+  1326→  1326→  Serial.println(g_r0_calibrated, 4);
+  1327→  1327→
+  1328→  1328→  // Sanity check
+  1329→  1329→  if (g_r0_calibrated < 1.0f || g_r0_calibrated > 200.0f) {
+  1330→  1330→    Serial.println(F("[NVS] R0 out of bounds — using default"));
+  1331→  1331→    g_r0_calibrated = MQ135_R0_DEFAULT;
+  1332→  1332→  }
+  1333→  1333→}
+  1334→  1334→
+  1335→  1335→void saveR0ToNvs(float r0) {
+  1336→  1336→  g_prefs.begin(NVS_NAMESPACE, false);    // read-write
+  1337→  1337→  g_prefs.putFloat(NVS_KEY_R0, r0);
+  1338→  1338→  g_prefs.end();
+  1339→  1339→  Serial.print(F("[NVS] Saved R0 = "));
+  1340→  1340→  Serial.println(r0, 4);
+  1341→  1341→}
+  1342→  1342→
+  1343→  1343→// =====================================================================
+  1344→  1344→//  SECTION 11 : DHT11 READING (with caching)
+  1345→  1345→//  DHT11 is slow (1 reading per 2.5s max). We cache the latest reading
+  1346→  1346→//  in g_dhtTempC / g_dhtHumi so the DSP pipeline always has a value.
+  1347→  1347→// =====================================================================
+  1348→  1348→
+  1349→  1349→void readDht11() {
+  1350→  1350→  TempAndHumidity th = g_dht.getTempAndHumidity();
+  1351→  1351→  if (g_dht.getStatus() == DHTesp::ERROR_NONE) {
+  1352→  1352→    g_dhtTempC = (float)th.temperature;
+  1353→  1353→    g_dhtHumi  = (float)th.humidity;
+  1354→  1354→    g_dhtOk    = true;
+  1355→  1355→  } else {
+  1356→  1356→    // Keep last good reading — don't overwrite with NaN/error
+  1357→  1357→    g_dhtOk = false;
+  1358→  1358→    Serial.print(F("[DHT] Error: "));
+  1359→  1359→    Serial.println(g_dht.getStatusString());
+  1360→  1360→  }
+  1361→  1361→}
+  1362→  1362→
+  1363→  1363→// =====================================================================
+  1364→  1364→//  SECTION 12 : HTTP API HANDLERS
+  1365→  1365→// =====================================================================
+  1366→  1366→
+  1367→  1367→void handleRoot() {
+  1368→  1368→  // Tiny landing page with clickable links to endpoints.
+  1369→  1369→  String html = F(
+  1370→  1370→    "<!doctype html><html><head><meta charset='utf-8'>"
+  1371→  1371→    "<title>Aerometer MGA v5</title>"
+  1372→  1372→    "<style>body{font-family:monospace;background:#0b0e14;color:#9be7ff;"
+  1373→  1373→    "padding:20px}a{color:#00e676}h1{color:#fff}</style></head><body>"
+  1374→  1374→    "<h1>AEROMETER MGA v5</h1>"
+  1375→  1375→    "<p>NH3-Only DSP Firmware &mdash; KIR SMAN 1 Plampang / ECOFLAR</p>"
+  1376→  1376→    "<ul>"
+  1377→  1377→    "<li><a href='/data'>/data</a> &mdash; JSON sensor snapshot</li>"
+  1378→  1378→    "<li><a href='/start?duration=60'>/start?duration=60</a></li>"
+  1379→  1379→    "<li><a href='/stop'>/stop</a></li>"
+  1380→  1380→    "<li><a href='/reset'>/reset</a> &mdash; clear baseline</li>"
+  1381→  1381→    "<li><a href='/calibrate'>/calibrate</a> &mdash; re-run 30s R0 calibration</li>"
+  1382→  1382→    "<li><a href='/buzzer?mode=15'>/buzzer?mode=15</a> (0..15)</li>"
+  1383→  1383→    "<li><a href='/oled?mode=5'>/oled?mode=5</a>   (0..10)</li>"
+  1384→  1384→    "</ul></body></html>"
+  1385→  1385→  );
+  1386→  1386→  g_server.send(200, "text/html", html);
+  1387→  1387→}
+  1388→  1388→
+  1389→  1389→// ---- GET /data — full JSON sensor snapshot ----
+  1390→  1390→void handleData() {
+  1391→  1391→  String json;
+  1392→  1392→  buildJson(json);
+  1393→  1393→  g_server.sendHeader("Access-Control-Allow-Origin", "*");
+  1394→  1394→  g_server.send(200, "application/json", json);
+  1395→  1395→}
+  1396→  1396→
+  1397→  1397→// ---- GET /start?duration=N — start measurement for N seconds ----
+  1398→  1398→void handleStart() {
+  1399→  1399→  uint16_t dur = DEFAULT_DURATION;
+  1400→  1400→  if (g_server.hasArg("duration")) {
+  1401→  1401→    dur = (uint16_t)g_server.arg("duration").toInt();
+  1402→  1402→    if (dur == 0) dur = DEFAULT_DURATION;
+  1403→  1403→  }
+  1404→  1404→  g_measureActive   = true;
+  1405→  1405→  g_measureStartMs  = millis();
+  1406→  1406→  g_measureDuration = dur;
+  1407→  1407→  // Reset milestone beeps
+  1408→  1408→  g_beep25 = g_beep50 = g_beep75 = false;
+  1409→  1409→
+  1410→  1410→  // Snapshot baseline (current NH3 + ratio) for rel/amp calculations
+  1411→  1411→  g_baselineNh3   = g_nh3_final;
+  1412→  1412→  g_baselineRatio = g_ratio;
+  1413→  1413→  g_baselineSet   = true;
+  1414→  1414→
+  1415→  1415→  Serial.print(F("[MEAS] START duration=")); Serial.println(dur);
+  1416→  1416→  g_server.send(200, "application/json", "{\"ok\":true,\"duration\":" + String(dur) + "}");
+  1417→  1417→}
+  1418→  1418→
+  1419→  1419→// ---- GET /stop — stop active measurement ----
+  1420→  1420→void handleStop() {
+  1421→  1421→  g_measureActive = false;
+  1422→  1422→  Serial.println(F("[MEAS] STOP"));
+  1423→  1423→  g_server.send(200, "application/json", "{\"ok\":true}");
+  1424→  1424→}
+  1425→  1425→
+  1426→  1426→// ---- GET /reset — clear baseline ----
+  1427→  1427→void handleReset() {
+  1428→  1428→  g_baselineSet   = false;
+  1429→  1429→  g_baselineNh3   = 0.0f;
+  1430→  1430→  g_baselineRatio = 1.0f;
+  1431→  1431→  Serial.println(F("[BASE] RESET"));
+  1432→  1432→  g_server.send(200, "application/json", "{\"ok\":true}");
+  1433→  1433→}
+  1434→  1434→
+  1435→  1435→// ---- GET /calibrate — re-run 30s R0 baseline calibration ----
+  1436→  1436→//  Sets g_calibrationMode = 2 (HTTP-triggered). The main loop samples
+  1437→  1437→//  Rs every 500ms and accumulates. After 30s, finalizeCalibration()
+  1438→  1438→//  computes the new R0 and saves to NVS.
+  1439→  1439→void handleCalibrate() {
+  1440→  1440→  if (g_calibrationMode != 0) {
+  1441→  1441→    g_server.send(409, "application/json",
+  1442→  1442→                  "{\"ok\":false,\"error\":\"calibration already in progress\"}");
+  1443→  1443→    return;
+  1444→  1444→  }
+  1445→  1445→  g_calibrationMode  = 2;             // HTTP-triggered
+  1446→  1446→  g_calibrationStart = millis();
+  1447→  1447→  g_calibRsSum       = 0.0f;
+  1448→  1448→  g_calibRsCount     = 0;
+  1449→  1449→  Serial.println(F("[CALIB] HTTP-triggered 30s R0 calibration started"));
+  1450→  1450→  g_server.send(200, "application/json",
+  1451→  1451→                "{\"ok\":true,\"duration_ms\":30000,\"message\":\"calibrating 30s\"}");
+  1452→  1452→}
+  1453→  1453→
+  1454→  1454→// ---- GET /buzzer?mode=N — play buzzer sound ----
+  1455→  1455→void handleBuzzer() {
+  1456→  1456→  uint8_t mode = 0;
+  1457→  1457→  if (g_server.hasArg("mode")) {
+  1458→  1458→    mode = (uint8_t)g_server.arg("mode").toInt();
+  1459→  1459→  }
+  1460→  1460→  if (mode > BUZZER_MODE_MAX) mode = BUZZER_MODE_MAX;
+  1461→  1461→  g_buzzerMode = mode;
+  1462→  1462→  Serial.print(F("[BUZZ] mode=")); Serial.println(mode);
+  1463→  1463→  playBuzzerMode(mode);
+  1464→  1464→  g_server.send(200, "application/json",
+  1465→  1465→                "{\"ok\":true,\"mode\":" + String(mode) + "}");
+  1466→  1466→}
+  1467→  1467→
+  1468→  1468→// ---- GET /oled?mode=N — switch OLED animation ----
+  1469→  1469→void handleOled() {
+  1470→  1470→  uint8_t mode = 0;
+  1471→  1471→  if (g_server.hasArg("mode")) {
+  1472→  1472→    mode = (uint8_t)g_server.arg("mode").toInt();
+  1473→  1473→  }
+  1474→  1474→  if (mode > OLED_MODE_MAX) mode = OLED_MODE_MAX;
+  1475→  1475→  g_oledMode = mode;
+  1476→  1476→  // Reset auto-cycle when entering mode 10
+  1477→  1477→  if (mode == 10) {
+  1478→  1478→    g_autoCycleLastSwap = millis();
+  1479→  1479→    g_autoCycleIdx = 1;
+  1480→  1480→  }
+  1481→  1481→  Serial.print(F("[OLED] mode=")); Serial.println(mode);
+  1482→  1482→  g_server.send(200, "application/json",
+  1483→  1483→                "{\"ok\":true,\"mode\":" + String(mode) + "}");
+  1484→  1484→}
+  1485→  1485→
+  1486→  1486→void setupHttpRoutes() {
+  1487→  1487→  g_server.on("/",       HTTP_GET, handleRoot);
+  1488→  1488→  g_server.on("/data",   HTTP_GET, handleData);
+  1489→  1489→  g_server.on("/start",  HTTP_GET, handleStart);
+  1490→  1490→  g_server.on("/stop",   HTTP_GET, handleStop);
+  1491→  1491→  g_server.on("/reset",  HTTP_GET, handleReset);
+  1492→  1492→  g_server.on("/calibrate", HTTP_GET, handleCalibrate);
+  1493→  1493→  g_server.on("/buzzer", HTTP_GET, handleBuzzer);
+  1494→  1494→  g_server.on("/oled",   HTTP_GET, handleOled);
+  1495→  1495→  g_server.onNotFound([]() {
+  1496→  1496→    g_server.send(404, "application/json", "{\"error\":\"not found\"}");
+  1497→  1497→  });
+  1498→  1498→  g_server.begin();
+  1499→  1499→  Serial.println(F("[HTTP] Server started on port 80"));
+  1500→  1500→}
+  1501→  1501→
+  1502→  1502→// =====================================================================
+  1503→  1503→//  SECTION 13 : JSON BUILDER
+  1504→  1504→//  Builds the /data JSON response using String concatenation.
+  1505→  1505→//  NO ArduinoJson dependency — keeps binary size smaller.
+  1506→  1506→//
+  1507→  1507→//  Format (exact contract — CO2/CO/Alcohol always 0 in v5):
+  1508→  1508→//    {
+  1509→  1509→//      "ts":      <millis>,
+  1510→  1510→//      "mq135":   { "adc","vout","rs","ratio","nh3","co2":0,"co":0,"alcohol":0 },
+  1511→  1511→//      "delta":   { "nh3","co2":0,"co":0,"alcohol":0,"ratio" },
+  1512→  1512→//      "rel":     { "nh3","co2":0,"co":0,"alcohol":0 },
+  1513→  1513→//      "amp":     { "nh3","co2":0,"co":0,"alcohol":0 },
+  1514→  1514→//      "baseline":{ "set","nh3","co2":0,"co":0,"alcohol":0,"ratio" },
+  1515→  1515→//      "dht11":   { "temp","humi","ok" },
+  1516→  1516→//      "wifi":    { "rssi","ip","connected","reconnects" },
+  1517→  1517→//      "measure": { "active","elapsed","duration" },
+  1518→  1518→//      "buzzer":  { "mode" },
+  1519→  1519→//      "oled":    { "mode" }
+  1520→  1520→//    }
+  1521→  1521→// =====================================================================
+  1522→  1522→
+  1523→  1523→void buildJson(String &out) {
+  1524→  1524→  out.reserve(900);
+  1525→  1525→  out = "{";
+  1526→  1526→
+  1527→  1527→  // ---- ts : system uptime in milliseconds ----
+  1528→  1528→  out += "\"ts\":";
+  1529→  1529→  out += String((uint32_t)millis());
+  1530→  1530→
+  1531→  1531→  // ---- mq135 block : raw sensor values + NH3 (CO2/CO/Alcohol = 0) ----
+  1532→  1532→  out += ",\"mq135\":{";
+  1533→  1533→  out += "\"adc\":"     + String((uint16_t)g_adc_avg);
+  1534→  1534→  out += ",\"vout\":"   + f4(g_vout);
+  1535→  1535→  out += ",\"rs\":"     + f4(g_rs);
+  1536→  1536→  out += ",\"ratio\":"  + f4(g_ratio);
+  1537→  1537→  out += ",\"nh3\":"    + f4(g_nh3_final);
+  1538→  1538→  out += ",\"co2\":0";
+  1539→  1539→  out += ",\"co\":0";
+  1540→  1540→  out += ",\"alcohol\":0";
+  1541→  1541→  out += "}";
+  1542→  1542→
+  1543→  1543→  // ---- delta block : current - previous tick ----
+  1544→  1544→  float d_nh3   = g_havePrev ? (g_nh3_final - g_prev_nh3)   : 0.0f;
+  1545→  1545→  float d_ratio = g_havePrev ? (g_ratio      - g_prev_ratio) : 0.0f;
+  1546→  1546→  out += ",\"delta\":{";
+  1547→  1547→  out += "\"nh3\":"     + f4(d_nh3);
+  1548→  1548→  out += ",\"co2\":0";
+  1549→  1549→  out += ",\"co\":0";
+  1550→  1550→  out += ",\"alcohol\":0";
+  1551→  1551→  out += ",\"ratio\":"  + f4(d_ratio);
+  1552→  1552→  out += "}";
+  1553→  1553→
+  1554→  1554→  // ---- rel block : current / baseline (relative change) ----
+  1555→  1555→  float rel_nh3 = g_baselineSet ? safeDiv(g_nh3_final, g_baselineNh3) : 1.0f;
+  1556→  1556→  out += ",\"rel\":{";
+  1557→  1557→  out += "\"nh3\":"     + f4(rel_nh3);
+  1558→  1558→  out += ",\"co2\":0";
+  1559→  1559→  out += ",\"co\":0";
+  1560→  1560→  out += ",\"alcohol\":0";
+  1561→  1561→  out += "}";
+  1562→  1562→
+  1563→  1563→  // ---- amp block : (current - baseline) / baseline * 100 (amplitude %) ----
+  1564→  1564→  float amp_nh3 = g_baselineSet ? safePct(g_nh3_final - g_baselineNh3, g_baselineNh3) : 0.0f;
+  1565→  1565→  out += ",\"amp\":{";
+  1566→  1566→  out += "\"nh3\":"     + f4(amp_nh3);
+  1567→  1567→  out += ",\"co2\":0";
+  1568→  1568→  out += ",\"co\":0";
+  1569→  1569→  out += ",\"alcohol\":0";
+  1570→  1570→  out += "}";
+  1571→  1571→
+  1572→  1572→  // ---- baseline block : snapshot at measurement start ----
+  1573→  1573→  out += ",\"baseline\":{";
+  1574→  1574→  out += "\"set\":"     + String(g_baselineSet ? 1 : 0);
+  1575→  1575→  out += ",\"nh3\":"    + f4(g_baselineNh3);
+  1576→  1576→  out += ",\"co2\":0";
+  1577→  1577→  out += ",\"co\":0";
+  1578→  1578→  out += ",\"alcohol\":0";
+  1579→  1579→  out += ",\"ratio\":"  + f4(g_baselineRatio);
+  1580→  1580→  out += "}";
+  1581→  1581→
+  1582→  1582→  // ---- dht11 block ----
+  1583→  1583→  out += ",\"dht11\":{";
+  1584→  1584→  out += "\"temp\":"    + f2(g_dhtTempC);
+  1585→  1585→  out += ",\"humi\":"   + f2(g_dhtHumi);
+  1586→  1586→  out += ",\"ok\":"     + String(g_dhtOk ? 1 : 0);
+  1587→  1587→  out += "}";
+  1588→  1588→
+  1589→  1589→  // ---- wifi block (with reconnects counter — NEW in v5) ----
+  1590→  1590→  out += ",\"wifi\":{";
+  1591→  1591→  out += "\"rssi\":"       + String((int)g_wifiRssi);
+  1592→  1592→  out += ",\"ip\":\""      + g_wifiIp + "\"";
+  1593→  1593→  out += ",\"connected\":" + String(g_wifiConnected ? 1 : 0);
+  1594→  1594→  out += ",\"reconnects\":" + String((unsigned)g_wifiReconnects);
+  1595→  1595→  out += "}";
+  1596→  1596→
+  1597→  1597→  // ---- measure block ----
+  1598→  1598→  uint32_t elapsed = g_measureActive ? (millis() - g_measureStartMs) / 1000 : 0;
+  1599→  1599→  out += ",\"measure\":{";
+  1600→  1600→  out += "\"active\":"   + String(g_measureActive ? 1 : 0);
+  1601→  1601→  out += ",\"elapsed\":" + String((unsigned)elapsed);
+  1602→  1602→  out += ",\"duration\":" + String((unsigned)g_measureDuration);
+  1603→  1603→  out += "}";
+  1604→  1604→
+  1605→  1605→  // ---- buzzer & oled modes ----
+  1606→  1606→  out += ",\"buzzer\":{\"mode\":" + String(g_buzzerMode) + "}";
+  1607→  1607→  out += ",\"oled\":{\"mode\":"   + String(g_oledMode)   + "}";
+  1608→  1608→
+  1609→  1609→  out += "}";
+  1610→  1610→}
+  1611→  1611→
+  1612→  1612→// =====================================================================
+  1613→  1613→//  SECTION 14 : NUMERIC HELPERS
+  1614→  1614→// =====================================================================
+  1615→  1615→
+  1616→  1616→// Safe division — returns 1.0 if denominator near zero (prevents NaN in JSON)
+  1617→  1617→float safeDiv(float a, float b) {
+  1618→  1618→  if (fabsf(b) < 0.0001f) return 1.0f;
+  1619→  1619→  return a / b;
+  1620→  1620→}
+  1621→  1621→
+  1622→  1622→// Safe percentage — returns 0.0 if base near zero
+  1623→  1623→float safePct(float delta, float base) {
+  1624→  1624→  if (fabsf(base) < 0.0001f) return 0.0f;
+  1625→  1625→  return (delta / base) * 100.0f;
+  1626→  1626→}
+  1627→  1627→
+  1628→  1628→// Format float to 4 decimal places as String (NO integer rounding in DSP,
+  1629→  1629→// only at JSON output for readability — full precision preserved internally).
+  1630→  1630→String f4(float v) {
+  1631→  1631→  char buf[20];
+  1632→  1632→  snprintf(buf, sizeof(buf), "%.4f", (double)v);
+  1633→  1633→  return String(buf);
+  1634→  1634→}
+  1635→  1635→
+  1636→  1636→// Format float to 3 decimal places
+  1637→  1637→String f3(float v) {
+  1638→  1638→  char buf[20];
+  1639→  1639→  snprintf(buf, sizeof(buf), "%.3f", (double)v);
+  1640→  1640→  return String(buf);
+  1641→  1641→}
+  1642→  1642→
+  1643→  1643→// Format float to 2 decimal places
+  1644→  1644→String f2(float v) {
+  1645→  1645→  char buf[20];
+  1646→  1646→  snprintf(buf, sizeof(buf), "%.2f", (double)v);
+  1647→  1647→  return String(buf);
+  1648→  1648→}
+  1649→  1649→
+  1650→  1650→// Format seconds as MM:SS or HH:MM:SS
+  1651→  1651→String formatTimeMMSS(uint32_t seconds) {
+  1652→  1652→  uint32_t hh = seconds / 3600;
+  1653→  1653→  uint32_t mm = (seconds % 3600) / 60;
+  1654→  1654→  uint32_t ss = seconds % 60;
+  1655→  1655→  char buf[16];
+  1656→  1656→  if (hh > 0) {
+  1657→  1657→    snprintf(buf, sizeof(buf), "%02u:%02u:%02u",
+  1658→  1658→             (unsigned)hh, (unsigned)mm, (unsigned)ss);
+  1659→  1659→  } else {
+  1660→  1660→    snprintf(buf, sizeof(buf), "%02u:%02u",
+  1661→  1661→             (unsigned)mm, (unsigned)ss);
+  1662→  1662→  }
+  1663→  1663→  return String(buf);
+  1664→  1664→}
+  1665→  1665→
+  1666→  1666→// =====================================================================
+  1667→  1667→//  SECTION 15 : WiFi SETUP & MAINTENANCE
+  1668→  1668→//  Stability settings (kept from v4):
+  1669→  1669→//    • setSleep(false)       — disable power-saving (causes drops)
+  1670→  1670→//    • setAutoReconnect(true) — auto-reconnect on disconnect
+  1671→  1671→//    • persistent(true)       — save credentials in NVS
+  1672→  1672→//    • 60s connect timeout, 3s reconnect retry
+  1673→  1673→// =====================================================================
+  1674→  1674→
+  1675→  1675→void setupWiFi() {
+  1676→  1676→  Serial.println(F("[WIFI] Connecting..."));
+  1677→  1677→  Serial.print  (F("  SSID: ")); Serial.println(WIFI_SSID);
+  1678→  1678→
+  1679→  1679→  // Stability settings — CRITICAL for reliable long-running sessions
+  1680→  1680→  WiFi.setSleep(false);            // Disable power-saving (prevents random drops)
+  1681→  1681→  WiFi.setAutoReconnect(true);     // Auto-reconnect on disconnect
+  1682→  1682→  WiFi.persistent(true);           // Save credentials in NVS
+  1683→  1683→  WiFi.mode(WIFI_STA);
+  1684→  1684→
+  1685→  1685→  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  1686→  1686→
+  1687→  1687→  uint32_t startAttempt = millis();
+  1688→  1688→  while (WiFi.status() != WL_CONNECTED &&
+  1689→  1689→         (millis() - startAttempt) < WIFI_CONNECT_TIMEOUT_MS) {
+  1690→  1690→    delay(100);
+  1691→  1691→    // Briefly show progress on OLED
+  1692→  1692→    uint32_t elapsed = millis() - startAttempt;
+  1693→  1693→    drawWarmupProgress(elapsed, WIFI_CONNECT_TIMEOUT_MS, "WIFI CONNECT");
+  1694→  1694→    // Blink status LED during connect attempt
+  1695→  1695→    digitalWrite(PIN_STATUS_LED, ((millis() / 250) % 2) ? HIGH : LOW);
+  1696→  1696→  }
+  1697→  1697→
+  1698→  1698→  if (WiFi.status() == WL_CONNECTED) {
+  1699→  1699→    g_wifiConnected = true;
+  1700→  1700→    g_wifiIp        = WiFi.localIP().toString();
+  1701→  1701→    g_wifiRssi      = WiFi.RSSI();
+  1702→  1702→    Serial.print  (F("[WIFI] Connected. IP="));
+  1703→  1703→    Serial.print  (g_wifiIp);
+  1704→  1704→    Serial.print  (F("  RSSI="));
+  1705→  1705→    Serial.println(g_wifiRssi);
+  1706→  1706→    digitalWrite(PIN_STATUS_LED, HIGH);    // Solid on = connected
+  1707→  1707→  } else {
+  1708→  1708→    Serial.println(F("[WIFI] Failed — starting softAP fallback"));
+  1709→  1709→    WiFi.mode(WIFI_AP);
+  1710→  1710→    WiFi.softAP(WIFI_FALLBACK_AP_SSID);
+  1711→  1711→    g_wifiIp = WiFi.softAPIP().toString();
+  1712→  1712→    Serial.print  (F("[WIFI] AP IP="));
+  1713→  1713→    Serial.println(g_wifiIp);
+  1714→  1714→    digitalWrite(PIN_STATUS_LED, LOW);
+  1715→  1715→  }
+  1716→  1716→}
+  1717→  1717→
+  1718→  1718→// Periodically refresh WiFi stats and handle reconnects.
+  1719→  1719→void refreshWifiStats() {
+  1720→  1720→  uint32_t now = millis();
+  1721→  1721→  if (now - g_lastWifiCheck < WIFI_CHECK_INTERVAL_MS) return;
+  1722→  1722→  g_lastWifiCheck = now;
+  1723→  1723→
+  1724→  1724→  bool connectedNow = (WiFi.status() == WL_CONNECTED);
+  1725→  1725→
+  1726→  1726→  if (connectedNow) {
+  1727→  1727→    g_wifiConnected = true;
+  1728→  1728→    g_wifiRssi      = WiFi.RSSI();
+  1729→  1729→    g_wifiIp        = WiFi.localIP().toString();
+  1730→  1730→    digitalWrite(PIN_STATUS_LED, HIGH);
+  1731→  1731→
+  1732→  1732→    // One-shot connection-success melody
+  1733→  1733→    if (!g_wifiMelodyPlayed) {
+  1734→  1734→      g_wifiMelodyPlayed = true;
+  1735→  1735→      playBuzzerMode(15);
+  1736→  1736→      Serial.println(F("[WIFI] Connection success melody played"));
+  1737→  1737→    }
+  1738→  1738→  } else {
+  1739→  1739→    g_wifiConnected = false;
+  1740→  1740→    digitalWrite(PIN_STATUS_LED, ((now / 250) % 2) ? HIGH : LOW);  // blink
+  1741→  1741→
+  1742→  1742→    // Detect disconnect → increment reconnects counter
+  1743→  1743→    if (g_wifiWasConnected) {
+  1744→  1744→      g_wifiReconnects++;
+  1745→  1745→      g_wifiWasConnected = false;
+  1746→  1746→      Serial.print  (F("[WIFI] Disconnected! Reconnects="));
+  1747→  1747→      Serial.println(g_wifiReconnects);
+  1748→  1748→    }
+  1749→  1749→    // WiFi.setAutoReconnect(true) handles the actual reconnection attempt.
+  1750→  1750→  }
+  1751→  1751→
+  1752→  1752→  g_wifiWasConnected = connectedNow;
+  1753→  1753→}
+  1754→  1754→
+  1755→  1755→// =====================================================================
+  1756→  1756→//  SECTION 16 : BUTTON HANDLING
+  1757→  1757→//  Short press  → cycle measurement duration (60 / 300 / 600 / 1800 / 3600 s)
+  1758→  1758→//  Long press   → toggle measurement (start/stop)
+  1759→  1759→// =====================================================================
+  1760→  1760→
+  1761→  1761→void handleButton() {
+  1762→  1762→  g_buttonState = digitalRead(PIN_BUTTON);
+  1763→  1763→  uint32_t now = millis();
+  1764→  1764→
+  1765→  1765→  // Detect press (HIGH → LOW transition)
+  1766→  1766→  if (g_buttonState == LOW && g_lastButtonState == HIGH) {
+  1767→  1767→    g_buttonDownMs   = now;
+  1768→  1768→    g_longPressFired = false;
+  1769→  1769→  }
+  1770→  1770→
+  1771→  1771→  // Detect long-press while held
+  1772→  1772→  if (g_buttonState == LOW && !g_longPressFired &&
+  1773→  1773→      (now - g_buttonDownMs) >= BUTTON_LONG_MS) {
+  1774→  1774→    g_longPressFired = true;
+  1775→  1775→    // Toggle measurement
+  1776→  1776→    if (g_measureActive) {
+  1777→  1777→      g_measureActive = false;
+  1778→  1778→      Serial.println(F("[BTN] Long-press: STOP measurement"));
+  1779→  1779→      playBuzzerMode(1);
+  1780→  1780→    } else {
+  1781→  1781→      // Start with current duration selection
+  1782→  1782→      g_measureActive   = true;
+  1783→  1783→      g_measureStartMs  = millis();
+  1784→  1784→      g_measureDuration = DURATION_OPTIONS[g_durationIdx];
+  1785→  1785→      g_beep25 = g_beep50 = g_beep75 = false;
+  1786→  1786→      // Snapshot baseline
+  1787→  1787→      g_baselineNh3   = g_nh3_final;
+  1788→  1788→      g_baselineRatio = g_ratio;
+  1789→  1789→      g_baselineSet   = true;
+  1790→  1790→      Serial.print  (F("[BTN] Long-press: START measurement duration="));
+  1791→  1791→      Serial.println(g_measureDuration);
+  1792→  1792→      playBuzzerMode(2);
+  1793→  1793→    }
+  1794→  1794→  }
+  1795→  1795→
+  1796→  1796→  // Detect release (LOW → HIGH transition) — register short press only if
+  1797→  1797→  // long-press was NOT already fired.
+  1798→  1798→  if (g_buttonState == HIGH && g_lastButtonState == LOW) {
+  1799→  1799→    uint32_t heldMs = now - g_buttonDownMs;
+  1800→  1800→    if (!g_longPressFired && heldMs >= BUTTON_SHORT_MS) {
+  1801→  1801→      // Short press: cycle duration
+  1802→  1802→      g_durationIdx = (g_durationIdx + 1) % DURATION_OPTIONS_COUNT;
+  1803→  1803→      Serial.print  (F("[BTN] Short-press: duration="));
+  1804→  1804→      Serial.println(DURATION_OPTIONS[g_durationIdx]);
+  1805→  1805→      playBuzzerMode(1);
+  1806→  1806→    }
+  1807→  1807→  }
+  1808→  1808→
+  1809→  1809→  g_lastButtonState = g_buttonState;
+  1810→  1810→}
+  1811→  1811→
+  1812→  1812→// =====================================================================
+  1813→  1813→//  SECTION 17 : MEASUREMENT MILESTONE BEEPS
+  1814→  1814→//  Plays a short beep at 25% / 50% / 75% of duration; auto-stop + melody
+  1815→  1815→//  at 100%. Non-blocking — checks elapsed vs duration each tick.
+  1816→  1816→// =====================================================================
+  1817→  1817→
+  1818→  1818→void checkMilestoneBeeps() {
+  1819→  1819→  if (!g_measureActive) return;
+  1820→  1820→
+  1821→  1821→  uint32_t elapsed = (millis() - g_measureStartMs) / 1000;
+  1822→  1822→  uint32_t duration = g_measureDuration;
+  1823→  1823→  if (duration == 0) return;
+  1824→  1824→
+  1825→  1825→  uint32_t pct = (elapsed * 100) / duration;
+  1826→  1826→
+  1827→  1827→  if (!g_beep25 && pct >= 25) { g_beep25 = true; playBuzzerMode(1); Serial.println(F("[MILE] 25%")); }
+  1828→  1828→  if (!g_beep50 && pct >= 50) { g_beep50 = true; playBuzzerMode(1); Serial.println(F("[MILE] 50%")); }
+  1829→  1829→  if (!g_beep75 && pct >= 75) { g_beep75 = true; playBuzzerMode(1); Serial.println(F("[MILE] 75%")); }
+  1830→  1830→
+  1831→  1831→  if (elapsed >= duration) {
+  1832→  1832→    Serial.println(F("[MILE] 100% — auto-stop"));
+  1833→  1833→    g_measureActive = false;
+  1834→  1834→    playBuzzerMode(15);   // completion melody
+  1835→  1835→  }
+  1836→  1836→}
+  1837→  1837→
+  1838→  1838→// =====================================================================
+  1839→  1839→//  SECTION 18 : SERIAL DEBUG OUTPUT
+  1840→  1840→//  Structured JSON-like telemetry line every PRINT_INTERVAL_MS.
+  1841→  1841→// =====================================================================
+  1842→  1842→
+  1843→  1843→void emitSerialState() {
+  1844→  1844→  uint32_t now = millis();
+  1845→  1845→  if (now - g_lastPrint < PRINT_INTERVAL_MS) return;
+  1846→  1846→  g_lastPrint = now;
+  1847→  1847→
+  1848→  1848→  // One-line JSON-ish telemetry (NOT the same as /data — this is for serial debug)
+  1849→  1849→  Serial.print(F("{\"type\":\"tick\",\"ts\":"));
+  1850→  1850→  Serial.print((unsigned long)now);
+  1851→  1851→  Serial.print(F(",\"nh3\":"));    Serial.print(g_nh3_final, 4);
+  1852→  1852→  Serial.print(F(",\"nh3_raw\":"));Serial.print(g_nh3_raw, 4);
+  1853→  1853→  Serial.print(F(",\"nh3_comp\":"));Serial.print(g_nh3_compensated, 4);
+  1854→  1854→  Serial.print(F(",\"adc\":"));    Serial.print((unsigned)g_adc_avg);
+  1855→  1855→  Serial.print(F(",\"vout\":"));   Serial.print(g_vout, 4);
+  1856→  1856→  Serial.print(F(",\"rs\":"));     Serial.print(g_rs, 4);
+  1857→  1857→  Serial.print(F(",\"ratio\":"));  Serial.print(g_ratio, 4);
+  1858→  1858→  Serial.print(F(",\"r0\":"));     Serial.print(g_r0_calibrated, 4);
+  1859→  1859→  Serial.print(F(",\"temp\":"));   Serial.print(g_dhtTempC, 2);
+  1860→  1860→  Serial.print(F(",\"humi\":"));   Serial.print(g_dhtHumi, 2);
+  1861→  1861→  Serial.print(F(",\"rssi\":"));   Serial.print((int)g_wifiRssi);
+  1862→  1862→  Serial.print(F(",\"measure\":"));Serial.print(g_measureActive ? 1 : 0);
+  1863→  1863→  Serial.print(F(",\"calib\":"));  Serial.print(g_calibrationMode);
+  1864→  1864→  Serial.println(F("}"));
+  1865→  1865→}
+  1866→  1866→
+  1867→  1867→// =====================================================================
+  1868→  1868→//  SECTION 19 : OLED HARDWARE INIT
+  1869→  1869→// =====================================================================
+  1870→  1870→
+  1871→  1871→void setupOled() {
+  1872→  1872→  g_oled.begin();
+  1873→  1873→  g_oled.clearBuffer();
+  1874→  1874→  g_oled.setFont(u8g2_font_6x12_tr);
+  1875→  1875→  g_oled.drawStr(8, 12, "AEROMETER MGA");
+  1876→  1876→  g_oled.drawStr(20, 28, "v5 NH3 DSP");
+  1877→  1877→  g_oled.drawStr(16, 44, "ECOFLAR Research");
+  1878→  1878→  g_oled.drawStr(28, 60, "booting...");
+  1879→  1879→  g_oled.sendBuffer();
+  1880→  1880→}
+  1881→  1881→
+  1882→  1882→// =====================================================================
+  1883→  1883→//  SECTION 20 : SETUP  (called once at boot)
+  1884→  1884→// =====================================================================
+  1885→  1885→
+  1886→  1886→void setup() {
+  1887→  1887→  // ---- Serial ----
+  1888→  1888→  Serial.begin(SERIAL_BAUD);
+  1889→  1889→  delay(200);
+  1890→  1890→  Serial.println();
+  1891→  1891→  Serial.println(F("======================================================"));
+  1892→  1892→  Serial.println(F("  AEROMETER MGA  v5  — NH3 DSP Firmware"));
+  1893→  1893→  Serial.println(F("  KIR SMAN 1 Plampang / ECOFLAR Research"));
+  1894→  1894→  Serial.println(F("======================================================"));
+  1895→  1895→
+  1896→  1896→  // ---- Status LED ----
+  1897→  1897→  pinMode(PIN_STATUS_LED, OUTPUT);
+  1898→  1898→  digitalWrite(PIN_STATUS_LED, LOW);
+  1899→  1899→
+  1900→  1900→  // ---- Button ----
+  1901→  1901→  pinMode(PIN_BUTTON, INPUT_PULLUP);
+  1902→  1902→
+  1903→  1903→  // ---- ADC ----
+  1904→  1904→  analogReadResolution(12);          // 12-bit ADC (0..4095)
+  1905→  1905→  analogSetAttenuation(ADC_11db);    // 0..3.3V full-scale
+  1906→  1906→  pinMode(PIN_MQ135, INPUT);
+  1907→  1907→
+  1908→  1908→  // ---- OLED ----
+  1909→  1909→  setupOled();
+  1910→  1910→
+  1911→  1911→  // ---- DHT11 ----
+  1912→  1912→  g_dht.setup(PIN_DHT11, DHTesp::DHT11);
+  1913→  1913→  Serial.println(F("[DHT] DHT11 initialized on GPIO 32"));
+  1914→  1914→
+  1915→  1915→  // ---- Buzzer (LEDC) ----
+  1916→  1916→  // Support both Arduino-ESP32 core 2.x and 3.x
+  1917→  1917→  #if ESP_ARDUINO_VERSION_MAJOR >= 3
+  1918→  1918→    ledcAttach(PIN_BUZZER, BUZZER_BASE_FREQ, BUZZER_RESOLUTION);
+  1919→  1919→  #else
+  1920→  1920→    ledcSetup(BUZZER_LEDC_CHAN, BUZZER_BASE_FREQ, BUZZER_RESOLUTION);
+  1921→  1921→    ledcAttachPin(PIN_BUZZER, BUZZER_LEDC_CHAN);
+  1922→  1922→  #endif
+  1923→  1923→  buzzerOff();
+  1924→  1924→  Serial.println(F("[BUZZ] Buzzer initialized on GPIO 25"));
+  1925→  1925→
+  1926→  1926→  // ---- Load R0 from NVS (or default) ----
+  1927→  1927→  loadR0FromNvs();
+  1928→  1928→
+  1929→  1929→  // ---- Initial DHT11 read ----
+  1930→  1930→  delay(500);
+  1931→  1931→  readDht11();
+  1932→  1932→
+  1933→  1933→  // ---- WiFi ----
+  1934→  1934→  setupWiFi();
+  1935→  1935→
+  1936→  1936→  // ---- mDNS ----
+  1937→  1937→  if (MDNS.begin(MDNS_HOSTNAME)) {
+  1938→  1938→    Serial.print  (F("[mDNS] http://"));
+  1939→  1939→    Serial.print  (MDNS_HOSTNAME);
+  1940→  1940→    Serial.println(F(".local/"));
+  1941→  1941→    MDNS.addService("http", "tcp", 80);
+  1942→  1942→  } else {
+  1943→  1943→    Serial.println(F("[mDNS] Failed to start"));
+  1944→  1944→  }
+  1945→  1945→
+  1946→  1946→  // ---- HTTP routes ----
+  1947→  1947→  setupHttpRoutes();
+  1948→  1948→
+  1949→  1949→  // ---- Start 30-second warmup / R0 calibration ----
+  1950→  1950→  //  Boot warmup uses calibrationMode = 1. The main loop samples Rs
+  1951→  1951→  //  every 500ms and accumulates. After 30s, finalizeCalibration()
+  1952→  1952→  //  computes the new R0 and saves to NVS.
+  1953→  1953→  Serial.println(F("[WARMUP] Starting 30s MQ-135 warmup + R0 calibration"));
+  1954→  1954→  g_calibrationMode  = 1;             // boot warmup
+  1955→  1955→  g_calibrationStart = millis();
+  1956→  1956→  g_calibRsSum       = 0.0f;
+  1957→  1957→  g_calibRsCount     = 0;
+  1958→  1958→
+  1959→  1959→  Serial.println(F("[SETUP] Complete. Entering main loop."));
+  1960→  1960→}
+  1961→  1961→
+  1962→  1962→// =====================================================================
+  1963→  1963→//  SECTION 21 : MAIN LOOP
+  1964→  1964→//
+  1965→  1965→//  Timing:
+  1966→  1966→//    • MQ-135 DSP cycle : every 500ms (MQ135_LOOP_MS)
+  1967→  1967→//    • DHT11 read       : every 2500ms (DHT_READ_INTERVAL_MS)
+  1968→  1968→//    • OLED update      : every 150ms (OLED_UPDATE_MS)
+  1969→  1969→//    • WiFi stats       : every 5000ms (WIFI_CHECK_INTERVAL_MS)
+  1970→  1970→//    • Serial debug     : every 1000ms (PRINT_INTERVAL_MS)
+  1971→  1971→//
+  1972→  1972→//  During warmup/calibration, the loop still runs the DSP so the
+  1973→  1973→//  accumulator collects Rs samples. The OLED shows a progress bar.
+  1974→  1974→// =====================================================================
+  1975→  1975→
+  1976→  1976→uint32_t g_lastDspTick = 0;
+  1977→  1977→
+  1978→  1978→void loop() {
+  1979→  1979→  uint32_t now = millis();
+  1980→  1980→
+  1981→  1981→  // ---- HTTP server (always handle) ----
+  1982→  1982→  g_server.handleClient();
+  1983→  1983→
+  1984→  1984→  // ---- DHT11 periodic read (every 2.5s) ----
+  1985→  1985→  if (now - g_lastDhtRead >= DHT_READ_INTERVAL_MS) {
+  1986→  1986→    g_lastDhtRead = now;
+  1987→  1987→    readDht11();
+  1988→  1988→  }
+  1989→  1989→
+  1990→  1990→  // ---- DSP cycle (every 500ms) ----
+  1991→  1991→  if (now - g_lastDspTick >= MQ135_LOOP_MS) {
+  1992→  1992→    g_lastDspTick = now;
+  1993→  1993→
+  1994→  1994→    // Sample + compute (atomic — all 6 DSP stages in one call)
+  1995→  1995→    sampleAndComputeNh3();
+  1996→  1996→
+  1997→  1997→    // Always update delta tracking (so /data JSON shows correct delta
+  1998→  1998→    // even during calibration). This also prevents a stale-jump in delta
+  1999→  1999→    // when calibration completes (R0 changes — EMA reseeds cleanly).
+  2000→  2000→    g_prev_nh3   = g_nh3_final;
+
+[showing lines 1-2000 of 2002; use offset=2001 with limit to continue reading]
