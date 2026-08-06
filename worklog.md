@@ -582,3 +582,80 @@ Stage Summary:
 - Dashboard connects to ESP32 via /api/esp32 proxy
 - User can now switch to Real ESP32 mode and enter ESP32 IP
 - No more "reconnect terus" — proxy handles connection gracefully
+
+---
+Task ID: v18-dashboard-standalone
+Agent: orchestrator (main)
+Task: Create standalone v18 HTML dashboard per user spec (NH3 + Temp + Humi + Delta ADC)
+
+Work Log:
+- Analyzed user's ESP32 v18 code (6aerometer_mga.ino):
+  * JSON format: nh3 (2 decimals), vout (= Delta ADC), temp, humi
+  * HTTP routes: /data, /start, /stop, /reset, /calibrate, /buzzer, /oled
+  * Auto-CORS responder built-in
+  * NH3-only mode (CO2/CO/Alcohol = 0)
+
+- Created standalone HTML dashboard at /home/z/my-project/public/aerometer-v18.html:
+  1. MODERN DARK THEME (per spec):
+     * Dark background (#0a0e1a) with neon green/cyan accents
+     * Animated radial gradient background
+     * Glassmorphism cards with gradient backgrounds
+     * Inter font + JetBrains Mono for numbers
+
+  2. METRIC CARDS (4 cards, per spec):
+     * NH3 (ppm) — 2 decimals, green accent
+     * Temperature (°C) — 1 decimal, amber accent
+     * Humidity (%) — 1 decimal, cyan accent
+     * Delta ADC (V) — from json.mq135.vout, purple accent
+     * Each card: top border glow, hover lift effect, gradient background
+
+  3. REAL-TIME CHART (Chart.js, per spec):
+     * tension: 0.4 (smooth curved line)
+     * Anti-auto-scale: suggestedMin=0, dynamic suggestedMax
+     * Minimum 5 ppm range (prevents extreme zoom on micro-changes)
+     * Gradient fill (green fade under line)
+     * Smooth animations (400ms, easeInOutQuart)
+     * Time range buttons: 1m, 5m, 10m, ∞
+
+  4. BULLET-PROOF CONNECTIVITY (per spec):
+     * setInterval(fetchData, 1000ms) — 1 second polling
+     * fetchWithTimeout() — 3s timeout with AbortController
+     * Auto-reconnect: status changes to 🟡 "Reconnecting..." on error
+     * UI never breaks — chart maintains last values
+     * Status returns to 🟢 "Connected" when connection restored
+     * Only shows "Reconnecting" after 2 consecutive errors (prevents flicker)
+
+  5. CONTROL PANEL (per spec):
+     * Measurement: START, STOP, RESET, CALIBRATE
+     * OLED: Data, Ball, Matrix, Spectrum modes
+     * Buzzer: Off, Beep, Connect, Imperial
+     * All buttons: hover effects (lift + glow), color-coded
+     * fetch() in background (no page reload)
+
+  6. ADDITIONAL FEATURES:
+     * Stats bar: Peak, Min, Mean, Samples, RSSI, Uptime
+     * Timer display with measurement status
+     * Serial monitor (scrolling log, last 50 entries)
+     * Toast notifications for command feedback
+     * Demo mode toggle (simulated data vs real ESP32)
+     * IP address input field
+     * Responsive design (mobile-friendly)
+
+Testing (Agent Browser + VLM verified):
+- Dashboard loads: "Aerometer MGA v18 — NH3 Dashboard"
+- NH3: 1.73 ppm (2 decimals, per spec)
+- Temp: 27.7°C
+- Humidity: displayed
+- Delta ADC: displayed (from vout field)
+- Connection status: "Reconnecting..." → "Connected" (auto-reconnect working)
+- Control buttons: ▶ START visible and functional
+- Chart: canvas rendering (1190px wide)
+- VLM confirmed: "modern dark theme, neon accents, 4 metric cards, real-time chart, control panel, connection status"
+
+Stage Summary:
+- Standalone HTML dashboard created at /public/aerometer-v18.html
+- Accessible at: http://localhost:3000/aerometer-v18.html
+- Complete single-file solution (HTML+CSS+JS)
+- Matches user's v18 ESP32 API exactly
+- Bullet-proof connectivity (never breaks UI)
+- Professional UI/UX per spec

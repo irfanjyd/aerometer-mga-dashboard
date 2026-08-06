@@ -1,0 +1,1019 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Aerometer MGA v18 — NH3 Dashboard</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;600;700;800&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  :root {
+    --bg: #0a0e1a;
+    --bg-card: #111827;
+    --bg-card-hover: #1a2332;
+    --border: #1f2937;
+    --border-light: #374151;
+    --text: #f3f4f6;
+    --text-muted: #9ca3af;
+    --text-dim: #6b7280;
+    --accent: #10b981;
+    --accent-glow: #10b98155;
+    --cyan: #06b6d4;
+    --cyan-glow: #06b6d455;
+    --amber: #f59e0b;
+    --red: #ef4444;
+    --purple: #8b5cf6;
+  }
+
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: 'Inter', system-ui, sans-serif;
+    min-height: 100vh;
+    overflow-x: hidden;
+  }
+
+  /* Animated background gradient */
+  body::before {
+    content: '';
+    position: fixed;
+    top: 0; left: 0; right: 0; bottom: 0;
+    background: radial-gradient(circle at 20% 30%, #10b98108 0%, transparent 50%),
+                radial-gradient(circle at 80% 70%, #06b6d408 0%, transparent 50%);
+    pointer-events: none;
+    z-index: 0;
+  }
+
+  .container {
+    position: relative;
+    z-index: 1;
+    max-width: 1400px;
+    margin: 0 auto;
+    padding: 20px;
+  }
+
+  /* ===== HEADER ===== */
+  .header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 20px 24px;
+    background: linear-gradient(135deg, var(--bg-card), var(--bg-card-hover));
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    margin-bottom: 20px;
+    box-shadow: 0 4px 20px rgba(0,0,0,0.3);
+  }
+
+  .header-left h1 {
+    font-size: 1.5rem;
+    font-weight: 800;
+    background: linear-gradient(90deg, var(--accent), var(--cyan));
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    background-clip: text;
+    letter-spacing: 1px;
+  }
+
+  .header-left p {
+    color: var(--text-muted);
+    font-size: 0.8rem;
+    margin-top: 4px;
+  }
+
+  .header-right {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+
+  .connection-status {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 16px;
+    background: var(--bg);
+    border: 1px solid var(--border-light);
+    border-radius: 30px;
+    font-size: 0.85rem;
+    font-weight: 600;
+    transition: all 0.3s;
+  }
+
+  .status-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    animation: pulse 2s infinite;
+  }
+
+  .status-dot.connected { background: var(--accent); box-shadow: 0 0 10px var(--accent); }
+  .status-dot.reconnecting { background: var(--amber); box-shadow: 0 0 10px var(--amber); }
+  .status-dot.disconnected { background: var(--red); box-shadow: 0 0 10px var(--red); }
+
+  @keyframes pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.5; }
+  }
+
+  .ip-input {
+    background: var(--bg);
+    border: 1px solid var(--border-light);
+    color: var(--text);
+    padding: 8px 12px;
+    border-radius: 8px;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 0.85rem;
+    width: 140px;
+    transition: border-color 0.2s;
+  }
+
+  .ip-input:focus {
+    outline: none;
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-glow);
+  }
+
+  .demo-toggle {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 16px;
+    background: var(--bg);
+    border: 1px solid var(--border-light);
+    border-radius: 8px;
+    cursor: pointer;
+    font-size: 0.85rem;
+    font-weight: 600;
+    transition: all 0.2s;
+  }
+
+  .demo-toggle:hover { border-color: var(--accent); }
+  .demo-toggle.active { border-color: var(--purple); background: #8b5cf622; }
+
+  /* ===== METRIC CARDS ===== */
+  .metrics-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 16px;
+    margin-bottom: 20px;
+  }
+
+  .metric-card {
+    background: linear-gradient(135deg, var(--bg-card), var(--bg-card-hover));
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 24px;
+    position: relative;
+    overflow: hidden;
+    transition: all 0.3s;
+  }
+
+  .metric-card::before {
+    content: '';
+    position: absolute;
+    top: 0; left: 0; right: 0;
+    height: 3px;
+    background: var(--card-color, var(--accent));
+    box-shadow: 0 0 20px var(--card-glow, var(--accent-glow));
+  }
+
+  .metric-card:hover {
+    transform: translateY(-4px);
+    box-shadow: 0 8px 30px rgba(0,0,0,0.4);
+    border-color: var(--card-color, var(--accent));
+  }
+
+  .metric-card.nh3 { --card-color: var(--accent); --card-glow: var(--accent-glow); }
+  .metric-card.temp { --card-color: var(--amber); --card-glow: #f59e0b55; }
+  .metric-card.humi { --card-color: var(--cyan); --card-glow: var(--cyan-glow); }
+  .metric-card.delta { --card-color: var(--purple); --card-glow: #8b5cf655; }
+
+  .metric-label {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--text-muted);
+    font-size: 0.8rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 1px;
+    margin-bottom: 12px;
+  }
+
+  .metric-icon {
+    font-size: 1.2rem;
+  }
+
+  .metric-value {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 2.5rem;
+    font-weight: 700;
+    color: var(--card-color, var(--accent));
+    line-height: 1;
+    margin-bottom: 8px;
+    transition: color 0.3s;
+  }
+
+  .metric-unit {
+    font-size: 1rem;
+    color: var(--text-dim);
+    font-weight: 400;
+  }
+
+  .metric-sub {
+    font-size: 0.75rem;
+    color: var(--text-dim);
+  }
+
+  /* ===== CHART ===== */
+  .chart-container {
+    background: linear-gradient(135deg, var(--bg-card), var(--bg-card-hover));
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 24px;
+    margin-bottom: 20px;
+    box-shadow: 0 4px 20px rgba(0,0,0,0.3);
+  }
+
+  .chart-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 16px;
+  }
+
+  .chart-title {
+    font-size: 1.1rem;
+    font-weight: 700;
+    color: var(--text);
+  }
+
+  .chart-controls {
+    display: flex;
+    gap: 8px;
+  }
+
+  .chart-btn {
+    padding: 6px 14px;
+    background: var(--bg);
+    border: 1px solid var(--border-light);
+    color: var(--text-muted);
+    border-radius: 8px;
+    font-size: 0.75rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.2s;
+  }
+
+  .chart-btn:hover, .chart-btn.active {
+    background: var(--accent);
+    color: var(--bg);
+    border-color: var(--accent);
+  }
+
+  .chart-wrapper {
+    position: relative;
+    height: 350px;
+  }
+
+  /* ===== CONTROL PANEL ===== */
+  .control-panel {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 16px;
+    margin-bottom: 20px;
+  }
+
+  .control-section {
+    background: linear-gradient(135deg, var(--bg-card), var(--bg-card-hover));
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 20px;
+  }
+
+  .section-title {
+    font-size: 0.9rem;
+    font-weight: 700;
+    color: var(--text);
+    margin-bottom: 16px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .btn-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+    gap: 10px;
+  }
+
+  .ctrl-btn {
+    padding: 12px 16px;
+    background: var(--bg);
+    border: 1px solid var(--border-light);
+    color: var(--text);
+    border-radius: 10px;
+    font-size: 0.8rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.2s;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+  }
+
+  .ctrl-btn:hover {
+    transform: translateY(-2px);
+    border-color: var(--accent);
+    background: var(--bg-card-hover);
+    box-shadow: 0 4px 12px var(--accent-glow);
+  }
+
+  .ctrl-btn:active { transform: translateY(0); }
+
+  .ctrl-btn.start { border-color: var(--accent); color: var(--accent); }
+  .ctrl-btn.start:hover { background: var(--accent); color: var(--bg); }
+
+  .ctrl-btn.stop { border-color: var(--red); color: var(--red); }
+  .ctrl-btn.stop:hover { background: var(--red); color: var(--bg); box-shadow: 0 4px 12px #ef444455; }
+
+  .ctrl-btn.reset { border-color: var(--amber); color: var(--amber); }
+  .ctrl-btn.reset:hover { background: var(--amber); color: var(--bg); box-shadow: 0 4px 12px #f59e0b55; }
+
+  .ctrl-btn.calibrate { border-color: var(--cyan); color: var(--cyan); }
+  .ctrl-btn.calibrate:hover { background: var(--cyan); color: var(--bg); box-shadow: 0 4px 12px var(--cyan-glow); }
+
+  .ctrl-btn.active-mode {
+    background: var(--accent);
+    color: var(--bg);
+    border-color: var(--accent);
+  }
+
+  /* ===== STATS BAR ===== */
+  .stats-bar {
+    display: grid;
+    grid-template-columns: repeat(6, 1fr);
+    gap: 12px;
+    margin-bottom: 20px;
+  }
+
+  .stat-item {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px;
+    text-align: center;
+  }
+
+  .stat-label {
+    font-size: 0.7rem;
+    color: var(--text-dim);
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    margin-bottom: 6px;
+  }
+
+  .stat-value {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 1.1rem;
+    font-weight: 700;
+    color: var(--text);
+  }
+
+  /* ===== TIMER ===== */
+  .timer-display {
+    text-align: center;
+    padding: 16px;
+    background: var(--bg);
+    border: 1px solid var(--border-light);
+    border-radius: 12px;
+    margin-bottom: 16px;
+  }
+
+  .timer-value {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 2rem;
+    font-weight: 700;
+    color: var(--accent);
+    letter-spacing: 2px;
+  }
+
+  .timer-label {
+    font-size: 0.75rem;
+    color: var(--text-dim);
+    margin-top: 4px;
+  }
+
+  /* ===== SERIAL MONITOR ===== */
+  .serial-monitor {
+    background: #000;
+    border: 1px solid var(--border-light);
+    border-radius: 12px;
+    padding: 16px;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 0.75rem;
+    color: var(--accent);
+    height: 180px;
+    overflow-y: auto;
+    margin-top: 16px;
+  }
+
+  .serial-monitor::-webkit-scrollbar { width: 6px; }
+  .serial-monitor::-webkit-scrollbar-track { background: #111; }
+  .serial-monitor::-webkit-scrollbar-thumb { background: #333; border-radius: 3px; }
+
+  .serial-line { margin-bottom: 4px; }
+  .serial-time { color: var(--text-dim); }
+
+  /* ===== TOAST ===== */
+  .toast {
+    position: fixed;
+    bottom: 20px;
+    right: 20px;
+    padding: 14px 20px;
+    background: var(--bg-card);
+    border: 1px solid var(--accent);
+    border-radius: 12px;
+    color: var(--text);
+    font-size: 0.85rem;
+    font-weight: 600;
+    box-shadow: 0 8px 30px rgba(0,0,0,0.5);
+    transform: translateX(400px);
+    transition: transform 0.3s;
+    z-index: 1000;
+  }
+
+  .toast.show { transform: translateX(0); }
+  .toast.error { border-color: var(--red); }
+  .toast.success { border-color: var(--accent); }
+
+  /* ===== RESPONSIVE ===== */
+  @media (max-width: 1024px) {
+    .metrics-grid { grid-template-columns: repeat(2, 1fr); }
+    .control-panel { grid-template-columns: 1fr; }
+    .stats-bar { grid-template-columns: repeat(3, 1fr); }
+  }
+
+  @media (max-width: 600px) {
+    .metrics-grid { grid-template-columns: 1fr; }
+    .stats-bar { grid-template-columns: repeat(2, 1fr); }
+    .header { flex-direction: column; gap: 12px; align-items: flex-start; }
+    .header-right { width: 100%; }
+  }
+</style>
+</head>
+<body>
+<div class="container">
+  <!-- ===== HEADER ===== -->
+  <div class="header">
+    <div class="header-left">
+      <h1>AEROMETER MGA v18</h1>
+      <p>NH3 Single-Gas Analyzer · KIR SMAN 1 Plampang · ECOFLAR Research</p>
+    </div>
+    <div class="header-right">
+      <div class="connection-status" id="connStatus">
+        <span class="status-dot disconnected" id="statusDot"></span>
+        <span id="statusText">Disconnected</span>
+      </div>
+      <div class="demo-toggle" id="demoToggle" onclick="toggleDemo()">
+        <span id="demoLabel">DEMO</span>
+      </div>
+      <input type="text" class="ip-input" id="ipInput" value="172.20.10.2" placeholder="ESP32 IP">
+    </div>
+  </div>
+
+  <!-- ===== METRIC CARDS ===== -->
+  <div class="metrics-grid">
+    <div class="metric-card nh3">
+      <div class="metric-label"><span class="metric-icon">🟢</span> NH3 (Ammonia)</div>
+      <div class="metric-value" id="nh3Value">0.00<span class="metric-unit"> ppm</span></div>
+      <div class="metric-sub" id="nh3Sub">Baseline: —</div>
+    </div>
+    <div class="metric-card temp">
+      <div class="metric-label"><span class="metric-icon">🌡️</span> Temperature</div>
+      <div class="metric-value" id="tempValue">0.0<span class="metric-unit"> °C</span></div>
+      <div class="metric-sub" id="tempSub">DHT11 Sensor</div>
+    </div>
+    <div class="metric-card humi">
+      <div class="metric-label"><span class="metric-icon">💧</span> Humidity</div>
+      <div class="metric-value" id="humiValue">0.0<span class="metric-unit"> %</span></div>
+      <div class="metric-sub" id="humiSub">DHT11 Sensor</div>
+    </div>
+    <div class="metric-card delta">
+      <div class="metric-label"><span class="metric-icon">⚡</span> Delta ADC</div>
+      <div class="metric-value" id="deltaValue">0.00<span class="metric-unit"> V</span></div>
+      <div class="metric-sub" id="deltaSub">Signal Change</div>
+    </div>
+  </div>
+
+  <!-- ===== STATS BAR ===== -->
+  <div class="stats-bar">
+    <div class="stat-item">
+      <div class="stat-label">Peak NH3</div>
+      <div class="stat-value" id="statPeak">0.00</div>
+    </div>
+    <div class="stat-item">
+      <div class="stat-label">Min NH3</div>
+      <div class="stat-value" id="statMin">0.00</div>
+    </div>
+    <div class="stat-item">
+      <div class="stat-label">Mean</div>
+      <div class="stat-value" id="statMean">0.00</div>
+    </div>
+    <div class="stat-item">
+      <div class="stat-label">Samples</div>
+      <div class="stat-value" id="statSamples">0</div>
+    </div>
+    <div class="stat-item">
+      <div class="stat-label">RSSI</div>
+      <div class="stat-value" id="statRssi">— dBm</div>
+    </div>
+    <div class="stat-item">
+      <div class="stat-label">Uptime</div>
+      <div class="stat-value" id="statUptime">00:00</div>
+    </div>
+  </div>
+
+  <!-- ===== CHART ===== -->
+  <div class="chart-container">
+    <div class="chart-header">
+      <div class="chart-title">📊 Real-time NH3 Concentration</div>
+      <div class="chart-controls">
+        <button class="chart-btn active" onclick="setTimeRange(60)">1m</button>
+        <button class="chart-btn" onclick="setTimeRange(300)">5m</button>
+        <button class="chart-btn" onclick="setTimeRange(600)">10m</button>
+        <button class="chart-btn" onclick="setTimeRange(0)">∞</button>
+      </div>
+    </div>
+    <div class="chart-wrapper">
+      <canvas id="nh3Chart"></canvas>
+    </div>
+  </div>
+
+  <!-- ===== TIMER ===== -->
+  <div class="timer-display">
+    <div class="timer-value" id="timerValue">00:00 / 60:00</div>
+    <div class="timer-label" id="timerLabel">Measurement Timer (Idle)</div>
+  </div>
+
+  <!-- ===== CONTROL PANEL ===== -->
+  <div class="control-panel">
+    <div class="control-section">
+      <div class="section-title">🎬 Measurement Control</div>
+      <div class="btn-grid">
+        <button class="ctrl-btn start" onclick="sendCmd('start')">▶ START</button>
+        <button class="ctrl-btn stop" onclick="sendCmd('stop')">■ STOP</button>
+        <button class="ctrl-btn reset" onclick="sendCmd('reset')">↻ RESET</button>
+        <button class="ctrl-btn calibrate" onclick="sendCmd('calibrate')">⚖ CALIBRATE</button>
+      </div>
+    </div>
+    <div class="control-section">
+      <div class="section-title">🖥️ OLED & Buzzer Control</div>
+      <div class="btn-grid">
+        <button class="ctrl-btn" onclick="sendOled(0)">📊 Data</button>
+        <button class="ctrl-btn" onclick="sendOled(1)">⚽ Ball</button>
+        <button class="ctrl-btn" onclick="sendOled(5)">📶 Matrix</button>
+        <button class="ctrl-btn" onclick="sendOled(6)">📊 Spectrum</button>
+        <button class="ctrl-btn" onclick="sendBuzzer(0)">🔇 Off</button>
+        <button class="ctrl-btn" onclick="sendBuzzer(2)">🔔 Beep</button>
+        <button class="ctrl-btn" onclick="sendBuzzer(15)">🎵 Connect</button>
+        <button class="ctrl-btn" onclick="sendBuzzer(10)">⭐ Imperial</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===== SERIAL MONITOR ===== -->
+  <div class="serial-monitor" id="serialMonitor">
+    <div class="serial-line"><span class="serial-time">[BOOT]</span> Aerometer MGA v18 Dashboard ready...</div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+// ===== CONFIGURATION =====
+let demoMode = true;
+let ipAddress = '172.20.10.2';
+let timeRange = 60; // seconds (0 = infinite)
+let isMeasuring = false;
+let measureStart = 0;
+let measureDuration = 60;
+
+// Data storage
+const dataLog = {
+  ts: [],
+  nh3: [],
+  temp: [],
+  humi: [],
+  delta: []
+};
+
+// Statistics
+let stats = {
+  peak: 0,
+  min: Infinity,
+  sum: 0,
+  count: 0
+};
+
+// ===== CHART SETUP =====
+const ctx = document.getElementById('nh3Chart').getContext('2d');
+
+// Create gradient for chart fill
+function createGradient(chart) {
+  const { ctx, chartArea } = chart;
+  if (!chartArea) return 'rgba(16, 185, 129, 0.1)';
+  const gradient = ctx.createLinearGradient(0, chartArea.top, 0, chartArea.bottom);
+  gradient.addColorStop(0, 'rgba(16, 185, 129, 0.4)');
+  gradient.addColorStop(0.5, 'rgba(16, 185, 129, 0.15)');
+  gradient.addColorStop(1, 'rgba(16, 185, 129, 0.02)');
+  return gradient;
+}
+
+const chart = new Chart(ctx, {
+  type: 'line',
+  data: {
+    labels: [],
+    datasets: [{
+      label: 'NH3 (ppm)',
+      data: [],
+      borderColor: '#10b981',
+      backgroundColor: function(context) {
+        const chart = context.chart;
+        return createGradient(chart);
+      },
+      borderWidth: 2.5,
+      tension: 0.4, // Smooth curved line (per spec)
+      fill: true,
+      pointRadius: 0,
+      pointHoverRadius: 5,
+      pointHoverBackgroundColor: '#10b981',
+      pointHoverBorderColor: '#fff',
+      pointHoverBorderWidth: 2,
+    }]
+  },
+  options: {
+    responsive: true,
+    maintainAspectRatio: false,
+    animation: {
+      duration: 400,
+      easing: 'easeInOutQuart'
+    },
+    interaction: {
+      intersect: false,
+      mode: 'index'
+    },
+    scales: {
+      x: {
+        ticks: {
+          color: '#6b7280',
+          font: { size: 10, family: 'JetBrains Mono' },
+          maxTicksLimit: 10
+        },
+        grid: { color: '#1f2937' }
+      },
+      y: {
+        beginAtZero: true,
+        suggestedMin: 0, // Anti-auto-scale (per spec)
+        suggestedMax: 10, // Initial range
+        ticks: {
+          color: '#6b7280',
+          font: { size: 10, family: 'JetBrains Mono' }
+        },
+        grid: { color: '#1f2937' },
+        title: {
+          display: true,
+          text: 'NH3 (ppm)',
+          color: '#10b981',
+          font: { size: 12, weight: 'bold' }
+        }
+      }
+    },
+    plugins: {
+      legend: { display: false },
+      tooltip: {
+        backgroundColor: 'rgba(17, 24, 39, 0.95)',
+        titleColor: '#10b981',
+        bodyColor: '#f3f4f6',
+        borderColor: '#10b981',
+        borderWidth: 1,
+        padding: 12,
+        cornerRadius: 8,
+        titleFont: { family: 'Inter', weight: 'bold' },
+        bodyFont: { family: 'JetBrains Mono' },
+        callbacks: {
+          label: function(context) {
+            return `NH3: ${context.parsed.y.toFixed(2)} ppm`;
+          }
+        }
+      }
+    }
+  }
+});
+
+// ===== URL HELPERS =====
+function getDataUrl() {
+  if (demoMode) return '/api/mock-data';
+  return `http://${ipAddress.trim()}/data`;
+}
+
+function getCmdUrl(cmd, params = {}) {
+  const query = Object.entries(params).map(([k,v]) => `${k}=${v}`).join('&');
+  if (demoMode) return `/api/mock-data?cmd=${cmd}${query ? '&' + query : ''}`;
+  return `http://${ipAddress.trim()}/${cmd}${query ? '?' + query : ''}`;
+}
+
+// ===== FETCH WITH TIMEOUT =====
+async function fetchWithTimeout(url, timeoutMs = 3000) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      signal: controller.signal,
+      cache: 'no-store'
+    });
+    clearTimeout(timeout);
+    return res;
+  } catch (e) {
+    clearTimeout(timeout);
+    throw e;
+  }
+}
+
+// ===== CONNECTION STATUS =====
+function setStatus(status, text) {
+  const dot = document.getElementById('statusDot');
+  const txt = document.getElementById('statusText');
+  dot.className = 'status-dot ' + status;
+  txt.textContent = text;
+}
+
+// ===== TOAST NOTIFICATION =====
+function showToast(message, type = 'success') {
+  const toast = document.getElementById('toast');
+  toast.textContent = message;
+  toast.className = 'toast ' + type + ' show';
+  setTimeout(() => toast.classList.remove('show'), 3000);
+}
+
+// ===== SERIAL MONITOR LOG =====
+function logSerial(message) {
+  const monitor = document.getElementById('serialMonitor');
+  const time = new Date().toLocaleTimeString('id-ID');
+  const line = document.createElement('div');
+  line.className = 'serial-line';
+  line.innerHTML = `<span class="serial-time">[${time}]</span> ${message}`;
+  monitor.appendChild(line);
+  // Keep only last 50 lines
+  while (monitor.children.length > 50) {
+    monitor.removeChild(monitor.firstChild);
+  }
+  monitor.scrollTop = monitor.scrollHeight;
+}
+
+// ===== DATA FETCH LOOP (1000ms) =====
+let consecutiveErrors = 0;
+
+async function fetchData() {
+  try {
+    const res = await fetchWithTimeout(getDataUrl(), 3000);
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const d = await res.json();
+
+    // SUCCESS — reset error counter
+    consecutiveErrors = 0;
+    setStatus('connected', 'Connected');
+
+    // Update metric cards
+    const nh3 = d.mq135.nh3 || 0;
+    const temp = d.dht11.temp || 0;
+    const humi = d.dht11.humi || 0;
+    const delta = d.mq135.vout || 0; // Delta ADC (per spec)
+
+    document.getElementById('nh3Value').innerHTML = nh3.toFixed(2) + '<span class="metric-unit"> ppm</span>';
+    document.getElementById('tempValue').innerHTML = temp.toFixed(1) + '<span class="metric-unit"> °C</span>';
+    document.getElementById('humiValue').innerHTML = humi.toFixed(1) + '<span class="metric-unit"> %</span>';
+    document.getElementById('deltaValue').innerHTML = delta.toFixed(2) + '<span class="metric-unit"> V</span>';
+
+    // Baseline info
+    if (d.baseline && d.baseline.set) {
+      document.getElementById('nh3Sub').textContent = `Baseline: ${d.baseline.nh3.toFixed(2)} ppm`;
+    }
+
+    // Update stats
+    if (nh3 > stats.peak) stats.peak = nh3;
+    if (nh3 < stats.min) stats.min = nh3;
+    stats.sum += nh3;
+    stats.count++;
+
+    document.getElementById('statPeak').textContent = stats.peak.toFixed(2);
+    document.getElementById('statMin').textContent = stats.min === Infinity ? '0.00' : stats.min.toFixed(2);
+    document.getElementById('statMean').textContent = (stats.sum / stats.count).toFixed(2);
+    document.getElementById('statSamples').textContent = stats.count;
+
+    // WiFi stats
+    if (d.wifi) {
+      document.getElementById('statRssi').textContent = d.wifi.rssi + ' dBm';
+    }
+
+    // Uptime
+    if (d.ts) {
+      const sec = Math.floor(d.ts / 1000);
+      const m = Math.floor(sec / 60);
+      const s = sec % 60;
+      document.getElementById('statUptime').textContent =
+        String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0');
+    }
+
+    // Add to chart
+    const now = new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    chart.data.labels.push(now);
+    chart.data.datasets[0].data.push(nh3);
+
+    // Trim data based on time range
+    if (timeRange > 0 && chart.data.labels.length > timeRange) {
+      chart.data.labels.shift();
+      chart.data.datasets[0].data.shift();
+    } else if (chart.data.labels.length > 720) {
+      // Max 720 points
+      chart.data.labels.shift();
+      chart.data.datasets[0].data.shift();
+    }
+
+    // Anti-auto-scale: update Y-axis based on data range
+    const dataArr = chart.data.datasets[0].data;
+    if (dataArr.length > 0) {
+      const dataMin = Math.min(...dataArr);
+      const dataMax = Math.max(...dataArr);
+      const range = dataMax - dataMin;
+      if (range < 5) {
+        // Enforce minimum 5 ppm range (prevents extreme zoom)
+        const center = (dataMin + dataMax) / 2;
+        chart.options.scales.y.suggestedMin = Math.max(0, center - 2.5);
+        chart.options.scales.y.suggestedMax = center + 2.5;
+      } else {
+        chart.options.scales.y.suggestedMin = Math.max(0, dataMin - range * 0.1);
+        chart.options.scales.y.suggestedMax = dataMax + range * 0.1;
+      }
+    }
+
+    chart.update('none');
+
+    // Log to serial monitor
+    if (stats.count % 5 === 0) { // Log every 5th reading
+      logSerial(`NH3=${nh3.toFixed(2)}ppm T=${temp.toFixed(1)}°C H=${humi.toFixed(1)}% Δ=${delta.toFixed(2)}`);
+    }
+
+    // Check measurement status
+    if (d.measure) {
+      if (d.measure.active && !isMeasuring) {
+        isMeasuring = true;
+        measureStart = Date.now() - d.measure.elapsed * 1000;
+        measureDuration = d.measure.duration;
+        document.getElementById('timerLabel').textContent = 'Measurement Running';
+      } else if (!d.measure.active && isMeasuring) {
+        isMeasuring = false;
+        document.getElementById('timerLabel').textContent = 'Measurement Stopped';
+      }
+    }
+
+  } catch (e) {
+    consecutiveErrors++;
+    if (consecutiveErrors >= 2) {
+      setStatus('reconnecting', 'Reconnecting...');
+      // Keep chart data — don't break UI
+      logSerial(`⚠ Connection error (${consecutiveErrors}): ${e.message}`);
+    }
+  }
+}
+
+// ===== TIMER UPDATE =====
+function updateTimer() {
+  if (isMeasuring) {
+    const elapsed = Math.floor((Date.now() - measureStart) / 1000);
+    const m = Math.floor(elapsed / 60);
+    const s = elapsed % 60;
+    const durM = Math.floor(measureDuration / 60);
+    const durS = measureDuration % 60;
+    document.getElementById('timerValue').textContent =
+      String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0') +
+      ' / ' + String(durM).padStart(2, '0') + ':' + String(durS).padStart(2, '0');
+  }
+}
+
+// ===== CONTROL COMMANDS =====
+async function sendCmd(cmd) {
+  const params = cmd === 'start' ? { duration: measureDuration } : {};
+  try {
+    await fetchWithTimeout(getCmdUrl(cmd, params), 3000);
+    showToast(`✓ ${cmd.toUpperCase()} command sent`, 'success');
+    logSerial(`→ Command: ${cmd.toUpperCase()}`);
+
+    if (cmd === 'start') {
+      isMeasuring = true;
+      measureStart = Date.now();
+      document.getElementById('timerLabel').textContent = 'Measurement Running';
+      // Reset stats
+      stats = { peak: 0, min: Infinity, sum: 0, count: 0 };
+    } else if (cmd === 'stop') {
+      isMeasuring = false;
+      document.getElementById('timerLabel').textContent = 'Measurement Stopped';
+    } else if (cmd === 'reset') {
+      stats = { peak: 0, min: Infinity, sum: 0, count: 0 };
+      chart.data.labels = [];
+      chart.data.datasets[0].data = [];
+      chart.update();
+      logSerial('→ Baseline reset');
+    } else if (cmd === 'calibrate') {
+      showToast('⚖ Calibration started (60s)...', 'success');
+      logSerial('→ Auto-Zero calibration started');
+    }
+  } catch (e) {
+    showToast(`✗ ${cmd} failed: ${e.message}`, 'error');
+    logSerial(`✗ Command ${cmd} failed: ${e.message}`);
+  }
+}
+
+async function sendOled(mode) {
+  try {
+    await fetchWithTimeout(getCmdUrl('oled', { mode }), 3000);
+    showToast(`✓ OLED mode: ${mode}`, 'success');
+    logSerial(`→ OLED mode: ${mode}`);
+  } catch (e) {
+    showToast(`✗ OLED failed: ${e.message}`, 'error');
+  }
+}
+
+async function sendBuzzer(mode) {
+  try {
+    await fetchWithTimeout(getCmdUrl('buzzer', { mode }), 3000);
+    showToast(`✓ Buzzer mode: ${mode}`, 'success');
+    logSerial(`→ Buzzer mode: ${mode}`);
+  } catch (e) {
+    showToast(`✗ Buzzer failed: ${e.message}`, 'error');
+  }
+}
+
+// ===== UI HELPERS =====
+function toggleDemo() {
+  demoMode = !demoMode;
+  const toggle = document.getElementById('demoToggle');
+  const label = document.getElementById('demoLabel');
+  if (demoMode) {
+    toggle.classList.add('active');
+    label.textContent = 'DEMO MODE';
+    showToast('Demo mode ON (simulated data)', 'success');
+  } else {
+    toggle.classList.remove('active');
+    label.textContent = 'REAL ESP32';
+    ipAddress = document.getElementById('ipInput').value;
+    showToast(`Real ESP32 mode: ${ipAddress}`, 'success');
+  }
+  // Reset stats on mode switch
+  stats = { peak: 0, min: Infinity, sum: 0, count: 0 };
+  chart.data.labels = [];
+  chart.data.datasets[0].data = [];
+  chart.update();
+}
+
+function setTimeRange(seconds) {
+  timeRange = seconds;
+  document.querySelectorAll('.chart-btn').forEach(b => b.classList.remove('active'));
+  event.target.classList.add('active');
+  if (seconds === 0) {
+    showToast('Time range: Infinite', 'success');
+  } else {
+    showToast(`Time range: ${seconds}s`, 'success');
+  }
+}
+
+// ===== IP INPUT LISTENER =====
+document.getElementById('ipInput').addEventListener('change', function(e) {
+  ipAddress = e.target.value;
+  if (!demoMode) {
+    showToast(`IP updated: ${ipAddress}`, 'success');
+  }
+});
+
+// ===== INITIALIZATION =====
+logSerial('Dashboard v18 initialized');
+logSerial('Default: DEMO mode (simulated data)');
+logSerial('Click DEMO toggle to connect to real ESP32');
+
+// Start data fetch loop (1000ms = 1 second per spec)
+setInterval(fetchData, 1000);
+
+// Start timer update (200ms)
+setInterval(updateTimer, 200);
+
+// Initial fetch
+fetchData();
+</script>
+</body>
+</html>
