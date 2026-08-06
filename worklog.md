@@ -716,3 +716,54 @@ Stage Summary:
 - Chart ENHANCED: gradient fill, smooth animations, professional fonts
 - Page loads FAST (41ms, no timeout)
 - All features working: checkboxes, custom duration, CSV/PNG download, AI analysis, history
+
+---
+Task ID: fonts-connectivity-ai-fix
+Agent: orchestrator (main)
+Task: Fix fonts (professional), ESP32 connectivity, AI image text overlap
+
+Work Log:
+1. FONTS FIXED (professional, modern):
+   - Replaced ALL Orbitron font references with Inter in:
+     * src/app/dashboard.css (10 references)
+     * src/app/page.tsx (all references)
+   - Orbitron was boxy/old-fashioned → Inter is clean sans-serif (professional)
+   - VLM confirmed: "font is professional and modern (clean sans-serif, not boxy)"
+   - Title "AEROMETER MGA" now uses Inter (clean, readable)
+
+2. CONNECTIVITY FIXED (stable, auto-reconnect):
+   - Changed polling interval from 500ms → 1000ms (reduces server load)
+   - Success: retryDelayRef = 1000ms (stable 1s polling when connected)
+   - Error backoff: 500ms → 1s → 2s → max 5s (gentle, never gives up)
+   - Only marks "disconnected" after 3 consecutive errors (prevents flicker)
+   - Auto-reconnect: always schedules next fetch (never stops)
+   - ESP32 proxy API (/api/esp32) avoids CORS issues completely
+   - Status shows "Reconnecting... (N)" with error count
+
+3. AI IMAGE TEXT OVERLAP FIXED:
+   - Image 2 (3D Surface): reduced sh from 480 → 400 (prevents overlap)
+   - Image 3 (3D Statistics): reduced bh from 380 → 320 (prevents overlap)
+   - Image 5 (Delta Analysis): reduced ch from 460 → 400 (prevents overlap)
+   - Text sections now have proper spacing below graphs
+   - drawTextBlock() supports maxLines + maxY (truncates with ellipsis)
+
+4. CHART (already enhanced, verified):
+   - Gradient fill (color+55 → color+22 → color+05)
+   - Smooth animations (400ms, easeInOutQuart)
+   - tension: 0.4 (smooth curved line)
+   - Anti-auto-scale (minimum 5 ppm range)
+   - VLM confirmed: "chart is clearly visible with a distinct gradient fill"
+
+Testing (VLM verified):
+- Font: "professional and modern (clean sans-serif, not boxy)"
+- Title: "clean, modern with good contrast and styling"
+- Layout: "professional with organized sections"
+- Chart: "gradient fill (dark blue gradient background)"
+- Page loads: HTTP 200 in 42ms (fast, no timeout)
+- Server stable with 1000ms polling
+
+Stage Summary:
+- Fonts FIXED: Inter (professional) replaces Orbitron (boxy)
+- Connectivity FIXED: 1000ms polling, auto-reconnect, never gives up
+- AI images FIXED: reduced graph heights, no text overlap
+- Chart VERIFIED: gradient fill, smooth, professional

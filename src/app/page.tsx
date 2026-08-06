@@ -112,7 +112,7 @@ export default function Home() {
     alcohol: emptyStats(),
   });
   const termKeyRef = useRef(0);
-  const retryDelayRef = useRef(500);
+  const retryDelayRef = useRef(1000);
 
   const dataUrl = useCallback(() => {
     if (demoMode) return "/api/mock-data";
@@ -362,7 +362,7 @@ export default function Home() {
         const d = await res.json();
 
         consecutiveErrors = 0;
-        retryDelayRef.current = 500;
+        retryDelayRef.current = 1000; // Poll every 1s when connected (stable)
         if (!connected) {
           setConnected(true);
           setStatusText("Connected");
@@ -444,10 +444,10 @@ export default function Home() {
         const backoff = Math.min(500 * Math.pow(1.5, consecutiveErrors), 5000);
         retryDelayRef.current = backoff;
       }
-      timer = setTimeout(fetchData, Math.max(retryDelayRef.current, 500));
+      timer = setTimeout(fetchData, Math.max(retryDelayRef.current, 1000));
     }
 
-    timer = setTimeout(fetchData, 300);
+    timer = setTimeout(fetchData, 500);
     return () => {
       active = false;
       clearTimeout(timer);
@@ -631,7 +631,7 @@ export default function Home() {
               <input className="aero-ip" value={ipAddress} onChange={(e) => setIpAddress(e.target.value)} placeholder="172.20.10.2" />
             </>
           )}
-          <span style={{ color: "var(--t2)", fontSize: ".7em", fontFamily: "var(--font-orbitron)" }}>{lastUpdate}</span>
+          <span style={{ color: "var(--t2)", fontSize: ".7em", fontFamily: "var(--font-inter)" }}>{lastUpdate}</span>
         </div>
       </header>
 
@@ -733,9 +733,9 @@ export default function Home() {
               <ValueItem label="RH %" value={values.humi.toFixed(2)} borderColor="var(--gH)" />
             </div>
             <div style={{ marginTop: 6, fontSize: ".72em" }}>
-              <div style={{ display: "flex", justifyContent: "space-between" }}><span>ΔNH₃:</span><span style={{ color: "var(--gN)", fontFamily: "var(--font-orbitron)" }}>{values.dN.toFixed(4)}</span></div>
-              <div style={{ display: "flex", justifyContent: "space-between" }}><span>ΔCO₂:</span><span style={{ color: "var(--gC)", fontFamily: "var(--font-orbitron)" }}>{values.dC.toFixed(2)}</span></div>
-              <div style={{ display: "flex", justifyContent: "space-between" }}><span>Rs/R0:</span><span style={{ fontFamily: "var(--font-orbitron)" }}>{values.vR.toFixed(5)}</span></div>
+              <div style={{ display: "flex", justifyContent: "space-between" }}><span>ΔNH₃:</span><span style={{ color: "var(--gN)", fontFamily: "var(--font-inter)" }}>{values.dN.toFixed(4)}</span></div>
+              <div style={{ display: "flex", justifyContent: "space-between" }}><span>ΔCO₂:</span><span style={{ color: "var(--gC)", fontFamily: "var(--font-inter)" }}>{values.dC.toFixed(2)}</span></div>
+              <div style={{ display: "flex", justifyContent: "space-between" }}><span>Rs/R0:</span><span style={{ fontFamily: "var(--font-inter)" }}>{values.vR.toFixed(5)}</span></div>
             </div>
           </div>
         </aside>

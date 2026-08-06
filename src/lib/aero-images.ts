@@ -391,7 +391,7 @@ export function generateImage2_3DSurface(
   const ox = 200;
   const oy = 140;
   const sw = 700;
-  const sh = 480;
+  const sh = 400; // Reduced from 480 to prevent overlap with text
 
   // Isometric projection parameters
   const angleX = 0.55; // tilt
@@ -597,7 +597,7 @@ export function generateImage3_3DStats(
   const ox = 80;
   const oy = 140;
   const bw = 520;
-  const bh = 380;
+  const bh = 320; // Reduced from 380 to prevent overlap with text
 
   // floor grid
   ctx.fillStyle = COLORS.panel;
@@ -946,7 +946,7 @@ export function generateImage5_Delta(
   const cx = 80;
   const cy = 130;
   const cw = W - 380;
-  const ch = 460;
+  const ch = 400; // Reduced from 460 to prevent overlap with text
 
   ctx.fillStyle = COLORS.panel;
   ctx.fillRect(cx, cy, cw, ch);

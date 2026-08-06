@@ -49,13 +49,13 @@
   gap: 8px;
 }
 .aero-tw { display: flex; flex-direction: column; }
-.aero-ta { display: flex; font-family: var(--font-orbitron), 'Orbitron', monospace; font-size: 1.6em; font-weight: 900; letter-spacing: 4px; }
+.aero-ta { display: flex; font-family: var(--font-inter), 'Inter', system-ui, sans-serif; font-size: 1.6em; font-weight: 900; letter-spacing: 4px; }
 .aero-ta span { display: inline-block; animation: wave 2s ease-in-out infinite, neon 4s linear infinite; animation-delay: var(--d); }
 .aero-st { font-size: .72em; color: var(--t2); letter-spacing: 1.5px; margin-top: 3px; font-weight: 300; }
 .aero-cn { display: flex; align-items: center; gap: 8px; font-size: .82em; }
 .aero-dt { width: 10px; height: 10px; border-radius: 50%; background: var(--rd); transition: .3s; }
 .aero-dt.on { background: var(--gn); box-shadow: 0 0 10px var(--gn); animation: pulse 2s infinite; }
-.aero-ip { background: var(--cd); border: 1px solid var(--bd); color: var(--tx); padding: 5px 8px; border-radius: 4px; font-size: .82em; width: 130px; font-family: var(--font-orbitron), 'Orbitron', monospace; letter-spacing: 1px; }
+.aero-ip { background: var(--cd); border: 1px solid var(--bd); color: var(--tx); padding: 5px 8px; border-radius: 4px; font-size: .82em; width: 130px; font-family: var(--font-inter), 'Inter', system-ui, sans-serif; letter-spacing: 1px; }
 .aero-et { position: fixed; top: 10px; right: 10px; z-index: 100; }
 .aero-eb { background: var(--c2); border: 1px solid var(--bd); color: var(--ac); width: 32px; height: 32px; border-radius: 6px; cursor: pointer; font-size: 1em; transition: .2s; }
 .aero-eb:hover { background: var(--ac); color: #000; }
@@ -74,7 +74,7 @@
 .aero-db { background: var(--c2); border: 1px solid var(--bd); color: var(--tx); padding: 5px; border-radius: 5px; font-size: .74em; cursor: pointer; transition: .2s; text-align: center; font-weight: 400; }
 .aero-db:hover, .aero-db.ac { background: var(--ac); color: #000; border-color: var(--ac); font-weight: 700; }
 .aero-cdu { display: flex; gap: 4px; align-items: center; }
-.aero-cdu input { background: var(--c2); border: 1px solid var(--bd); color: var(--tx); padding: 4px 6px; border-radius: 4px; width: 60px; font-size: .82em; font-family: var(--font-orbitron), 'Orbitron', monospace; }
+.aero-cdu input { background: var(--c2); border: 1px solid var(--bd); color: var(--tx); padding: 4px 6px; border-radius: 4px; width: 60px; font-size: .82em; font-family: var(--font-inter), 'Inter', system-ui, sans-serif; }
 .aero-cdu select { background: var(--c2); border: 1px solid var(--bd); color: var(--tx); padding: 4px; border-radius: 4px; font-size: .78em; }
 .aero-bt { padding: 9px 14px; border: none; border-radius: 7px; font-size: .84em; cursor: pointer; font-weight: 700; transition: .15s; width: 100%; margin-bottom: 5px; position: relative; overflow: hidden; }
 .aero-bg3 { background: linear-gradient(135deg, #00c853, #00e676); color: #000; }
@@ -83,13 +83,13 @@
 .aero-bs3:hover { box-shadow: 0 0 14px var(--rd); }
 .aero-br3 { background: var(--c2); color: var(--tx); border: 1px solid var(--bd); }
 .aero-tb { display: flex; justify-content: center; align-items: center; gap: 10px; }
-.aero-td2 { font-family: var(--font-orbitron), 'Orbitron', monospace; font-size: 1.9em; color: var(--ac); text-shadow: 0 0 10px var(--ac); font-weight: 700; letter-spacing: 2px; }
+.aero-td2 { font-family: var(--font-inter), 'Inter', system-ui, sans-serif; font-size: 1.9em; color: var(--ac); text-shadow: 0 0 10px var(--ac); font-weight: 700; letter-spacing: 2px; }
 .aero-td2 small { font-size: .32em; color: var(--t2); display: block; text-align: center; font-family: var(--font-inter), 'Inter', sans-serif; font-weight: 300; letter-spacing: 0; }
 .aero-vg { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 .aero-vi { background: var(--c2); padding: 7px 9px; border-radius: 5px; border-left: 3px solid var(--bd); transition: .2s; }
 .aero-vi.pl { animation: vpulse .6s ease-out; }
 .aero-vi .lb { font-size: .62em; color: var(--t2); text-transform: uppercase; font-weight: 600; letter-spacing: .5px; }
-.aero-vi .nm { font-size: .98em; font-family: var(--font-orbitron), 'Orbitron', monospace; font-weight: 700; letter-spacing: .5px; }
+.aero-vi .nm { font-size: .98em; font-family: var(--font-inter), 'Inter', system-ui, sans-serif; font-weight: 700; letter-spacing: .5px; }
 .aero-bg2 { display: inline-block; padding: 1px 6px; border-radius: 7px; font-size: .58em; font-weight: 700; margin-left: 4px; vertical-align: middle; letter-spacing: .3px; }
 .aero-bg2.i { background: #00e67622; color: var(--gn); }
 .aero-bg2.n { background: #ffea0022; color: var(--yw); }
@@ -107,7 +107,7 @@
 .aero-sc h4 { font-size: .7em; margin-bottom: 5px; font-weight: 600; letter-spacing: .5px; }
 .aero-sr { display: flex; justify-content: space-between; font-size: .76em; padding: 2px 0; border-bottom: 1px solid #1a1a3a; font-weight: 400; }
 .aero-sr:last-child { border: none; }
-.aero-sr .sv { font-family: var(--font-orbitron), 'Orbitron', monospace; font-weight: 700; font-size: .74em; letter-spacing: .3px; }
+.aero-sr .sv { font-family: var(--font-inter), 'Inter', system-ui, sans-serif; font-weight: 700; font-size: .74em; letter-spacing: .3px; }
 .aero-bp2 { display: flex; gap: 4px; flex-wrap: wrap; }
 .aero-bb { padding: 4px 9px; border: 1px solid var(--bd); background: var(--c2); color: var(--tx); border-radius: 4px; font-size: .74em; cursor: pointer; transition: .15s; font-weight: 400; position: relative; overflow: hidden; }
 .aero-bb:hover { background: var(--ac); color: #000; }
@@ -129,12 +129,12 @@
 .aero-hist-card { background: var(--cd); border: 1px solid var(--bd); border-radius: 10px; padding: 12px; animation: fadeIn .3s; }
 .aero-hist-card.ai-active { border-color: #7c4dff; box-shadow: 0 0 12px #7c4dff33; }
 .aero-hist-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
-.aero-hist-title { font-family: var(--font-orbitron), 'Orbitron', monospace; font-size: .9em; color: var(--ac); letter-spacing: 1px; }
+.aero-hist-title { font-family: var(--font-inter), 'Inter', system-ui, sans-serif; font-size: .9em; color: var(--ac); letter-spacing: 1px; }
 .aero-hist-meta { font-size: .72em; color: var(--t2); }
 .aero-hist-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 6px; margin: 8px 0; }
 .aero-hist-stat { background: var(--c2); padding: 5px 8px; border-radius: 4px; font-size: .72em; }
 .aero-hist-stat .l { color: var(--t2); font-size: .9em; }
-.aero-hist-stat .v { font-family: var(--font-orbitron), 'Orbitron', monospace; font-weight: 700; color: var(--tx); }
+.aero-hist-stat .v { font-family: var(--font-inter), 'Inter', system-ui, sans-serif; font-weight: 700; color: var(--tx); }
 .aero-hist-btns { display: flex; gap: 6px; flex-wrap: wrap; }
 .aero-ai-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin-top: 10px; }
 .aero-ai-img-card { background: var(--c2); border: 1px solid var(--bd); border-radius: 8px; overflow: hidden; }
