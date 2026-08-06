@@ -115,9 +115,10 @@ export default function Home() {
   const tickRef = useRef(0);
 
   // ===== URL helpers =====
+  // Use proxy API for real ESP32 to avoid CORS issues
   const dataUrl = useCallback(() => {
     if (demoMode) return "/api/mock-data";
-    return `http://${ipAddress.trim()}/data`;
+    return `/api/esp32?ip=${encodeURIComponent(ipAddress.trim())}&path=/data`;
   }, [demoMode, ipAddress]);
 
   const ctlUrl = useCallback(
@@ -129,7 +130,8 @@ export default function Home() {
             .join("&")
         : "";
       if (demoMode) return `/api/mock-data?cmd=${cmd}${p ? "&" + p.slice(1) : ""}`;
-      return `http://${ipAddress.trim()}/${cmd}${p}`;
+      // Use proxy for real ESP32 (avoids CORS)
+      return `/api/esp32?ip=${encodeURIComponent(ipAddress.trim())}&path=/${cmd}${p}`;
     },
     [demoMode, ipAddress]
   );
