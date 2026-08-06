@@ -151,7 +151,7 @@ export default function Home() {
       pointRadius: 0,
       pointHoverRadius: 3,
       fill: true,
-      tension: 0.3,
+      tension: 0.4, // Smooth curved line (per megaprompt spec)
       hidden,
       yAxisID: yAxisID as string | undefined,
     });
@@ -190,8 +190,25 @@ export default function Home() {
             grid: { color: "#1a1a3a" },
             title: {
               display: true,
-              text: "Gas ppm",
-              color: "#888",
+              text: "NH₃ (ppm)",
+              color: "#00e676",
+            },
+            // ANTI-AUTO-SCALE: enforce minimum ±5 ppm range to prevent extreme zoom
+            // on micro-fluctuations (0.01 ppm changes won't look like giant spikes)
+            afterDataLimits: (axis: { min: number; max: number }) => {
+              const min = axis.min;
+              const max = axis.max;
+              const range = max - min;
+              if (range < 5) {
+                // Enforce minimum 5ppm visible range
+                const center = (min + max) / 2;
+                axis.min = Math.max(0, center - 2.5);
+                axis.max = center + 2.5;
+              }
+              // Add 10% padding top/bottom
+              const padding = (axis.max - axis.min) * 0.1;
+              axis.min = Math.max(0, axis.min - padding);
+              axis.max = axis.max + padding;
             },
           },
           y2: {
@@ -199,7 +216,19 @@ export default function Home() {
             beginAtZero: false,
             ticks: { color: "#888", font: { size: 9 } },
             grid: { drawOnChartArea: false },
-            title: { display: true, text: "Temp/RH", color: "#888" },
+            title: { display: true, text: "Temp °C / RH %", color: "#888" },
+            // Anti-auto-scale for Temp/Humi: minimum 10 unit range
+            afterDataLimits: (axis: { min: number; max: number }) => {
+              const range = axis.max - axis.min;
+              if (range < 10) {
+                const center = (axis.min + axis.max) / 2;
+                axis.min = center - 5;
+                axis.max = center + 5;
+              }
+              const padding = (axis.max - axis.min) * 0.1;
+              axis.min = axis.min - padding;
+              axis.max = axis.max + padding;
+            },
           },
         },
         plugins: {
@@ -939,33 +968,15 @@ export default function Home() {
             </div>
           </div>
 
-          {/* Values */}
+          {/* Values — NH3 + Temp + Humi only (per megaprompt spec) */}
           <div className="aero-cd2">
-            <h3>📊 Values</h3>
+            <h3>📊 Values (NH3-Only)</h3>
             <div className="aero-vg">
               <ValueItem
                 label="NH₃ ppm"
                 value={values.nh3.toFixed(4)}
                 borderColor="var(--gN)"
                 badge={badgeStr(values.nh3, "nh3")}
-              />
-              <ValueItem
-                label="CO₂ ppm"
-                value={values.co2.toFixed(1)}
-                borderColor="var(--gC)"
-                badge={badgeStr(values.co2, "co2")}
-              />
-              <ValueItem
-                label="CO ppm"
-                value={values.co.toFixed(4)}
-                borderColor="var(--gCo)"
-                badge={badgeStr(values.co, "co")}
-              />
-              <ValueItem
-                label="Alc ppm"
-                value={values.alcohol.toFixed(4)}
-                borderColor="var(--gA)"
-                badge={badgeStr(values.alcohol, "alcohol")}
               />
               <ValueItem
                 label="Temp °C"
@@ -983,12 +994,6 @@ export default function Home() {
                 <span>ΔNH₃:</span>
                 <span style={{ color: "var(--gN)", fontFamily: "var(--font-orbitron)" }}>
                   {values.dN.toFixed(4)}
-                </span>
-              </div>
-              <div style={{ display: "flex", justifyContent: "space-between" }}>
-                <span>ΔCO₂:</span>
-                <span style={{ color: "var(--gC)", fontFamily: "var(--font-orbitron)" }}>
-                  {values.dC.toFixed(2)}
                 </span>
               </div>
               <div style={{ display: "flex", justifyContent: "space-between" }}>
@@ -1080,9 +1085,9 @@ export default function Home() {
             </button>
           </div>
 
-          {/* Statistics grid */}
+          {/* Statistics grid — NH3 only (per megaprompt spec) */}
           <div className="aero-sg">
-            {GAS_KEYS.map((gas) => {
+            {(["nh3"] as GasKey[]).map((gas) => {
               const s = statsDisplay[gas];
               const cfg = GAS_CONFIG[gas];
               const mean = s.n > 0 ? s.mean : 0;
