@@ -481,8 +481,8 @@
         <span class="status-dot disconnected" id="statusDot"></span>
         <span id="statusText">Disconnected</span>
       </div>
-      <div class="demo-toggle" id="demoToggle" onclick="toggleDemo()">
-        <span id="demoLabel">DEMO</span>
+      <div class="demo-toggle" id="demoToggle" onclick="toggleDemo()" style="border-color: #10b981; background: #10b98122;">
+        <span id="demoLabel" style="color: #10b981;">REAL ESP32</span>
       </div>
       <input type="text" class="ip-input" id="ipInput" value="172.20.10.2" placeholder="ESP32 IP">
     </div>
@@ -598,7 +598,7 @@
 
 <script>
 // ===== CONFIGURATION =====
-let demoMode = true;
+let demoMode = false; // Default: REAL ESP32 (direct connect)
 let ipAddress = '172.20.10.2';
 let timeRange = 60; // seconds (0 = infinite)
 let isMeasuring = false;
@@ -736,7 +736,8 @@ async function fetchWithTimeout(url, timeoutMs = 3000) {
   try {
     const res = await fetch(url, {
       signal: controller.signal,
-      cache: 'no-store'
+      cache: 'no-store',
+      mode: demoMode ? 'same-origin' : 'cors' // CORS for direct ESP32
     });
     clearTimeout(timeout);
     return res;
@@ -966,11 +967,15 @@ function toggleDemo() {
   const toggle = document.getElementById('demoToggle');
   const label = document.getElementById('demoLabel');
   if (demoMode) {
-    toggle.classList.add('active');
+    toggle.style.borderColor = '#8b5cf6';
+    toggle.style.background = '#8b5cf622';
+    label.style.color = '#8b5cf6';
     label.textContent = 'DEMO MODE';
     showToast('Demo mode ON (simulated data)', 'success');
   } else {
-    toggle.classList.remove('active');
+    toggle.style.borderColor = '#10b981';
+    toggle.style.background = '#10b98122';
+    label.style.color = '#10b981';
     label.textContent = 'REAL ESP32';
     ipAddress = document.getElementById('ipInput').value;
     showToast(`Real ESP32 mode: ${ipAddress}`, 'success');
@@ -1003,8 +1008,8 @@ document.getElementById('ipInput').addEventListener('change', function(e) {
 
 // ===== INITIALIZATION =====
 logSerial('Dashboard v18 initialized');
-logSerial('Default: DEMO mode (simulated data)');
-logSerial('Click DEMO toggle to connect to real ESP32');
+logSerial('Default: REAL ESP32 mode (direct connect)');
+logSerial('Enter ESP32 IP and ensure device is powered on');
 
 // Start data fetch loop (1000ms = 1 second per spec)
 setInterval(fetchData, 1000);
